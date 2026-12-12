@@ -19,6 +19,18 @@ curl -fsSL https://raw.githubusercontent.com/kekkodance/frame-rechargeables/main
 
 Then in the headset, open **Settings → Controller → Steam Frame Controllers (Details)** to switch **Battery Chemistry** between **Alkaline (1.5V)** and **Ni-MH (1.2V Rechargeable)**.
 
+## How It Works
+
+1. **[driver/frame_rechargeables.c](driver/frame_rechargeables.c)** → `libframe_rechargeables.so`
+   - Loaded into `vrserver` via `~/.config/systemd/user/steamvr.service.d/frame-rechargeables.conf`
+   - Intercepts `driver_cv.so`'s `IVRProperties_001::WritePropertyBatch` calls for Steam Frame controller containers only.
+   - Valve's `driver_cv.so` maps controller voltage packet `0x23` (`voltage_mv`) linearly from `1100 mV` (0%) to `1500 mV` (100%). In `nimh` mode, `libframe_rechargeables.so` recovers `mV = 1100 + pct * 400` and applies a monotonic piecewise-linear AA Ni-MH discharge curve (`1100 mV → 1%`, `1250 mV → 50%`, `1350 mV → 100%`).
+   - Watches `~/.config/frame-rechargeables/chemistry` with `inotify` and immediately replays cached readings on change.
+
+2. **[ui/src/main.rs](ui/src/main.rs)** + **[ui/inject.js](ui/inject.js)** → `frame-rechargeables-ui`
+   - Zero-dependency static `aarch64` Rust binary
+   - Connects to Steam's built-in local CEF debug port (`127.0.0.1:8080`) and injects a native SteamOS `DropdownItem` right below **Battery** on the Steam Frame Controllers details page.
+
 ## Uninstall (removes all traces)
 
 Open **Konsole** on your Steam Frame, and type this in:
@@ -32,18 +44,6 @@ Or offline from the headset:
 ```sh
 ~/.local/share/frame-rechargeables/uninstall.sh
 ```
-
-## How It Works
-
-1. **[driver/frame_rechargeables.c](driver/frame_rechargeables.c)** → `libframe_rechargeables.so`
-   - Loaded into `vrserver` via `~/.config/systemd/user/steamvr.service.d/frame-rechargeables.conf`
-   - Intercepts `driver_cv.so`'s `IVRProperties_001::WritePropertyBatch` calls for Steam Frame controller containers only.
-   - Valve's `driver_cv.so` maps controller voltage packet `0x23` (`voltage_mv`) linearly from `1100 mV` (0%) to `1500 mV` (100%). In `nimh` mode, `libframe_rechargeables.so` recovers `mV = 1100 + pct * 400` and applies a monotonic piecewise-linear AA Ni-MH discharge curve (`1100 mV → 1%`, `1250 mV → 50%`, `1350 mV → 100%`).
-   - Watches `~/.config/frame-rechargeables/chemistry` with `inotify` and immediately replays cached readings on change.
-
-2. **[ui/src/main.rs](ui/src/main.rs)** + **[ui/inject.js](ui/inject.js)** → `frame-rechargeables-ui`
-   - Zero-dependency static `aarch64` Rust binary
-   - Connects to Steam's built-in local CEF debug port (`127.0.0.1:8080`) and injects a native SteamOS `DropdownItem` right below **Battery** on the Steam Frame Controllers details page.
 
 ## Development
 
