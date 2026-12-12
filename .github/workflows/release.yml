@@ -1,0 +1,60 @@
+name: Release aarch64 Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install aarch64 C cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Install Rust aarch64-unknown-linux-musl target
+        run: rustup target add aarch64-unknown-linux-musl
+
+      - name: Run lints and unit tests
+        run: make test
+
+      - name: Build optimized aarch64 artifacts
+        run: |
+          make aarch64
+          file dist/libframe_rechargeables.so dist/frame-rechargeables-ui
+          readelf -Ws dist/libframe_rechargeables.so || true
+          readelf -d dist/libframe_rechargeables.so | grep NEEDED
+          (cd dist && sha256sum libframe_rechargeables.so frame-rechargeables-ui > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          ls -lh dist/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: frame-rechargeables-aarch64
+          path: |
+            dist/libframe_rechargeables.so
+            dist/frame-rechargeables-ui
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/libframe_rechargeables.so \
+            dist/frame-rechargeables-ui \
+            dist/SHA256SUMS.txt \
+            install.sh \
+            uninstall.sh \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

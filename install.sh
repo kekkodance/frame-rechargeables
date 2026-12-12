@@ -1,0 +1,165 @@
+#!/bin/sh
+# frame-rechargeables: Steam Frame Ni-MH Controller Battery Mod installer
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/kekkodance/frame-rechargeables/main/install.sh | sh
+#   (or run ./install.sh locally from a checkout)
+set -eu
+
+REPO="${FRAME_RECHARGEABLES_REPO:-kekkodance/frame-rechargeables}"
+VERSION="${FRAME_RECHARGEABLES_VERSION:-latest}"
+
+INSTALL_DIR="${HOME}/.local/share/frame-rechargeables"
+CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/frame-rechargeables"
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+STEAMVR_DROPIN_DIR="${SYSTEMD_USER_DIR}/steamvr.service.d"
+
+log() {
+    printf '[frame-rechargeables] %s\n' "$1"
+}
+
+die() {
+    printf '[frame-rechargeables] ERROR: %s\n' "$1" >&2
+    exit 1
+}
+
+ARCH="$(uname -m)"
+if [ "$ARCH" != "aarch64" ] && [ "${FRAME_RECHARGEABLES_ALLOW_NON_AARCH64:-0}" != "1" ]; then
+    die "Steam Frame is aarch64, detected '${ARCH}'. Set FRAME_RECHARGEABLES_ALLOW_NON_AARCH64=1 to override."
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
+# Detect if invoked directly from a local repo checkout (never match /bin/sh when piped)
+SCRIPT_DIR=""
+case "$0" in
+    *install.sh)
+        if [ -f "$0" ]; then
+            SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+        fi
+        ;;
+esac
+
+if [ "$VERSION" = "latest" ]; then
+    RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+else
+    RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+fi
+
+download_file() {
+    url="$1"
+    dst="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$dst"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$dst" "$url"
+    else
+        die "Neither curl nor wget was found."
+    fi
+}
+
+log "Installing into ${INSTALL_DIR} (no rootfs changes required)"
+mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$SYSTEMD_USER_DIR" "$STEAMVR_DROPIN_DIR"
+
+# 1. Obtain libframe_rechargeables.so
+if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/dist/libframe_rechargeables.so" ]; then
+    log "Using local dist/libframe_rechargeables.so"
+    cp -f "${SCRIPT_DIR}/dist/libframe_rechargeables.so" "${TMP_DIR}/libframe_rechargeables.so"
+elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/libframe_rechargeables.so" ]; then
+    log "Using local libframe_rechargeables.so"
+    cp -f "${SCRIPT_DIR}/libframe_rechargeables.so" "${TMP_DIR}/libframe_rechargeables.so"
+elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/driver/frame_rechargeables.c" ] && command -v gcc >/dev/null 2>&1; then
+    log "Compiling libframe_rechargeables.so locally with gcc..."
+    CPU_FLAG="-march=armv9-a"
+    if gcc -mcpu=cortex-a720 -x c -c /dev/null -o /dev/null 2>/dev/null; then
+        CPU_FLAG="-mcpu=cortex-a720"
+    fi
+    gcc -Os -flto "$CPU_FLAG" -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
+        -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables \
+        -shared -Wl,--as-needed -Wl,--gc-sections -Wl,-O1 -Wl,--strip-all \
+        -o "${TMP_DIR}/libframe_rechargeables.so" \
+        "${SCRIPT_DIR}/driver/frame_rechargeables.c" \
+        -lpthread -ldl -lm
+else
+    log "Downloading libframe_rechargeables.so (${REPO} @ ${VERSION})..."
+    download_file "${RELEASE_BASE}/libframe_rechargeables.so" "${TMP_DIR}/libframe_rechargeables.so"
+fi
+
+# 2. Obtain frame-rechargeables-ui
+if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/dist/frame-rechargeables-ui" ]; then
+    log "Using local dist/frame-rechargeables-ui"
+    cp -f "${SCRIPT_DIR}/dist/frame-rechargeables-ui" "${TMP_DIR}/frame-rechargeables-ui"
+elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/frame-rechargeables-ui" ]; then
+    log "Using local frame-rechargeables-ui"
+    cp -f "${SCRIPT_DIR}/frame-rechargeables-ui" "${TMP_DIR}/frame-rechargeables-ui"
+elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/ui/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+    log "Compiling frame-rechargeables-ui locally with cargo..."
+    (cd "${SCRIPT_DIR}/ui" && cargo build --release)
+    cp -f "${SCRIPT_DIR}/ui/target/release/frame-rechargeables-ui" "${TMP_DIR}/frame-rechargeables-ui"
+else
+    log "Downloading frame-rechargeables-ui (${REPO} @ ${VERSION})..."
+    download_file "${RELEASE_BASE}/frame-rechargeables-ui" "${TMP_DIR}/frame-rechargeables-ui"
+fi
+
+# 3. Save a local copy of uninstall.sh for offline removal
+if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/uninstall.sh" ]; then
+    cp -f "${SCRIPT_DIR}/uninstall.sh" "${TMP_DIR}/uninstall.sh"
+else
+    download_file "${RELEASE_BASE}/uninstall.sh" "${TMP_DIR}/uninstall.sh" 2>/dev/null || true
+fi
+
+# Stop any running UI daemon before replacing binaries (avoids ETXTBSY on upgrades)
+systemctl --user stop frame-rechargeables-ui.service 2>/dev/null || true
+
+# Atomic install into INSTALL_DIR
+install -m 755 "${TMP_DIR}/libframe_rechargeables.so" "${INSTALL_DIR}/libframe_rechargeables.so"
+install -m 755 "${TMP_DIR}/frame-rechargeables-ui" "${INSTALL_DIR}/frame-rechargeables-ui"
+if [ -f "${TMP_DIR}/uninstall.sh" ]; then
+    install -m 755 "${TMP_DIR}/uninstall.sh" "${INSTALL_DIR}/uninstall.sh"
+fi
+
+# 4. Initialize default chemistry if not already configured
+if [ ! -f "${CONFIG_DIR}/chemistry" ]; then
+    printf 'nimh\n' > "${CONFIG_DIR}/chemistry"
+fi
+
+# 5. Install steamvr.service systemd user drop-in
+cat > "${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf" <<EOF
+[Service]
+Environment="LD_PRELOAD=${INSTALL_DIR}/libframe_rechargeables.so"
+EOF
+
+# 6. Install standalone Rust UI injector user service
+cat > "${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service" <<EOF
+[Unit]
+Description=Steam Frame Ni-MH Battery Chemistry System Settings UI
+PartOf=graphical-session.target
+After=steam.service
+
+[Service]
+Type=simple
+ExecStart=${INSTALL_DIR}/frame-rechargeables-ui
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+
+# 7. Reload systemd and enable/restart services
+systemctl --user daemon-reload
+systemctl --user enable frame-rechargeables-ui.service
+systemctl --user restart frame-rechargeables-ui.service
+
+if systemctl --user is-active --quiet steamvr.service 2>/dev/null; then
+    log "Restarting running steamvr.service to load libframe_rechargeables.so..."
+    systemctl --user restart steamvr.service || true
+else
+    log "steamvr.service is not currently active; libframe_rechargeables.so will load automatically next time SteamVR starts."
+fi
+
+printf '\n'
+log "Installed successfully!"
+log "Current chemistry: $(cat "${CONFIG_DIR}/chemistry")"
+log "In the headset, open: Settings -> Controller -> Steam Frame Controllers (Details)"
+log "To uninstall completely: ${INSTALL_DIR}/uninstall.sh"

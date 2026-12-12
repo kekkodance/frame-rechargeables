@@ -1,0 +1,6 @@
+# Build outputs
+/ui/target/
+/dist/
+
+# Local reverse-engineering archive (if present)
+/_re/
