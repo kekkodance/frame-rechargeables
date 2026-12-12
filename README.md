@@ -1,8 +1,12 @@
-# frame-rechargeables
+<div align="center">
+  <h1>
+    frame-rechargeables
+  </h1>
+</div>
+<img width="1078" height="473" alt="{FAAA5486-D95B-4A9E-A694-871623182A89}" src="https://github.com/user-attachments/assets/e6dc60da-3537-498e-ba51-c6b53085660c" />
 
 Fixes Steam Frame's controller battery percentage reporting for rechargeable Ni-MH AA batteries and adds a native **Battery Chemistry** (`Alkaline` / `Ni-MH`) dropdown directly inside **Settings → Controller → Steam Frame Controllers**.
 
-- **One-line install & complete zero-trace uninstall**
 - **No Decky Loader / no Python / no third-party crates**
 - **No read-only rootfs edits**: everything installs cleanly inside `$HOME`
 - **Tiny native footprint**: ~10 KB C `LD_PRELOAD` library + ~390 KB static Rust binary
@@ -11,7 +15,7 @@ Fixes Steam Frame's controller battery percentage reporting for rechargeable Ni-
 
 ## Install
 
-Open **Konsole** on your Steam Frame, and type this in:
+Open **Konsole** on your Steam Frame, and type in:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kekkodance/frame-rechargeables/main/install.sh | sh
@@ -33,7 +37,7 @@ Then in the headset, open **Settings → Controller → Steam Frame Controllers 
 
 ## Uninstall (removes all traces)
 
-Open **Konsole** on your Steam Frame, and type this in:
+Open **Konsole** on your Steam Frame, and type in:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kekkodance/frame-rechargeables/main/uninstall.sh | sh
