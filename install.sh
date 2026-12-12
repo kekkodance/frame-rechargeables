@@ -22,6 +22,17 @@ die() {
     exit 1
 }
 
+systemctl_user() {
+    USER_RUNTIME_DIR="/run/user/$(id -u)"
+    if [ -S "${USER_RUNTIME_DIR}/bus" ] && [ "${XDG_RUNTIME_DIR:-}" != "$USER_RUNTIME_DIR" ]; then
+        XDG_RUNTIME_DIR="$USER_RUNTIME_DIR" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${USER_RUNTIME_DIR}/bus" \
+            systemctl --user "$@"
+    else
+        systemctl --user "$@"
+    fi
+}
+
 ARCH="$(uname -m)"
 if [ "$ARCH" != "aarch64" ] && [ "${FRAME_RECHARGEABLES_ALLOW_NON_AARCH64:-0}" != "1" ]; then
     die "Steam Frame is aarch64, detected '${ARCH}'. Set FRAME_RECHARGEABLES_ALLOW_NON_AARCH64=1 to override."
@@ -109,7 +120,7 @@ else
 fi
 
 # Stop any running UI daemon before replacing binaries (avoids ETXTBSY on upgrades)
-systemctl --user stop frame-rechargeables-ui.service 2>/dev/null || true
+systemctl_user stop frame-rechargeables-ui.service 2>/dev/null || true
 
 # Atomic install into INSTALL_DIR
 install -m 755 "${TMP_DIR}/libframe_rechargeables.so" "${INSTALL_DIR}/libframe_rechargeables.so"
@@ -147,13 +158,13 @@ WantedBy=graphical-session.target
 EOF
 
 # 7. Reload systemd and enable/restart services
-systemctl --user daemon-reload
-systemctl --user enable frame-rechargeables-ui.service
-systemctl --user restart frame-rechargeables-ui.service
+systemctl_user daemon-reload
+systemctl_user enable frame-rechargeables-ui.service
+systemctl_user restart frame-rechargeables-ui.service
 
-if systemctl --user is-active --quiet steamvr.service 2>/dev/null; then
+if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
     log "Restarting running steamvr.service to load libframe_rechargeables.so..."
-    systemctl --user restart steamvr.service || true
+    systemctl_user restart steamvr.service || true
 else
     log "steamvr.service is not currently active; libframe_rechargeables.so will load automatically next time SteamVR starts."
 fi

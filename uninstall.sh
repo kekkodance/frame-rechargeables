@@ -12,8 +12,19 @@ log() {
     printf '[frame-rechargeables] %s\n' "$1"
 }
 
+systemctl_user() {
+    USER_RUNTIME_DIR="/run/user/$(id -u)"
+    if [ -S "${USER_RUNTIME_DIR}/bus" ] && [ "${XDG_RUNTIME_DIR:-}" != "$USER_RUNTIME_DIR" ]; then
+        XDG_RUNTIME_DIR="$USER_RUNTIME_DIR" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${USER_RUNTIME_DIR}/bus" \
+            systemctl --user "$@"
+    else
+        systemctl --user "$@"
+    fi
+}
+
 log "Stopping and disabling frame-rechargeables-ui.service..."
-systemctl --user disable --now frame-rechargeables-ui.service 2>/dev/null || true
+systemctl_user disable --now frame-rechargeables-ui.service 2>/dev/null || true
 pkill -f "${INSTALL_DIR}/frame-rechargeables-ui" 2>/dev/null || true
 
 log "Removing systemd units and drop-ins..."
@@ -23,12 +34,12 @@ rmdir "$STEAMVR_DROPIN_DIR" 2>/dev/null || true
 log "Removing binaries, cached files, and config..."
 rm -rf "$CONFIG_DIR" "$INSTALL_DIR"
 
-systemctl --user daemon-reload 2>/dev/null || true
-systemctl --user reset-failed frame-rechargeables-ui.service 2>/dev/null || true
+systemctl_user daemon-reload 2>/dev/null || true
+systemctl_user reset-failed frame-rechargeables-ui.service 2>/dev/null || true
 
-if systemctl --user is-active --quiet steamvr.service 2>/dev/null; then
+if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
     log "Restarting running steamvr.service to unload libframe_rechargeables.so..."
-    systemctl --user restart steamvr.service || true
+    systemctl_user restart steamvr.service || true
 fi
 
 log "All traces of frame-rechargeables have been removed."
