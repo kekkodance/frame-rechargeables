@@ -18,7 +18,7 @@ jobs:
       - name: Install aarch64 C cross-compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Install Rust aarch64-unknown-linux-musl target
         run: rustup target add aarch64-unknown-linux-musl
