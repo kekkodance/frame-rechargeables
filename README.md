@@ -6,7 +6,7 @@ Fixes Steam Frame's controller battery percentage reporting for rechargeable Ni-
 - **No Decky Loader / no Python / no third-party crates**
 - **No read-only rootfs edits**: everything installs cleanly inside `$HOME`
 - **Tiny native footprint**: ~10 KB C `LD_PRELOAD` library + ~390 KB static Rust binary
-- **Update-resistant**: hooks only the frozen OpenVR `IVRProperties_001` ABI and dynamically locates Steam's React components (zero hardcoded offsets, module IDs, or CSS hashes)
+- **Update-resistant**: hooks only the frozen OpenVR `IVRProperties_001` ABI and dynamically locates Steam's React components
 - **Live switching**: flipping Alkaline ↔ Ni-MH updates battery percentages immediately without restarting SteamVR
 
 ## Install
