@@ -496,6 +496,17 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn parse_content_length(hdr_str: &str) -> Option<usize> {
+    for line in hdr_str.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                return v.trim().parse().ok();
+            }
+        }
+    }
+    None
+}
+
 fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
     let addr: SocketAddr = format!("{}:{}", CDP_HOST, port)
         .parse()
@@ -511,12 +522,51 @@ fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
     stream.write_all(req.as_bytes())?;
 
     let mut raw = Vec::new();
-    stream.take(MAX_HTTP_RESPONSE_LEN).read_to_end(&mut raw)?;
-    let hdr_end = find_header_end(&raw)
+    let mut tmp = [0u8; 4096];
+    let mut hdr_end_opt: Option<usize> = None;
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+
+    while (raw.len() as u64) < MAX_HTTP_RESPONSE_LEN {
+        let n = match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        raw.extend_from_slice(&tmp[..n]);
+
+        if hdr_end_opt.is_none() {
+            if let Some(end) = find_header_end(&raw) {
+                let hdr_str = String::from_utf8_lossy(&raw[..end]);
+                content_len = parse_content_length(&hdr_str);
+                is_chunked = hdr_str
+                    .to_ascii_lowercase()
+                    .contains("transfer-encoding: chunked");
+                hdr_end_opt = Some(end);
+            }
+        }
+
+        if let Some(hdr_end) = hdr_end_opt {
+            if let Some(cl) = content_len {
+                if raw.len() >= hdr_end + cl {
+                    break;
+                }
+            } else if is_chunked && raw[hdr_end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                break;
+            }
+        }
+    }
+
+    let hdr_end = hdr_end_opt
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
-    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
-    let body = &raw[hdr_end..];
-    let decoded = if hdr_str.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let body = if let Some(cl) = content_len {
+        let end = (hdr_end + cl).min(raw.len());
+        &raw[hdr_end..end]
+    } else {
+        &raw[hdr_end..]
+    };
+    let decoded = if is_chunked {
         decode_chunked(body)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid chunked body"))?
     } else {
@@ -1006,6 +1056,33 @@ mod tests {
                 .and_then(Json::as_str),
             Some("alkaline")
         );
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_http_get_keepalive_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let body = r#"[{"title":"SharedJSContext","webSocketDebuggerUrl":"ws://127.0.0.1:8080/devtools/page/1"}]"#;
+        let body_owned = body.to_string();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 1024];
+            let _ = conn.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body_owned.len(),
+                body_owned
+            );
+            conn.write_all(resp.as_bytes()).expect("write");
+            // Keep socket open (simulating Chromium DevTools keep-alive) until client closes
+            let mut drain = [0u8; 64];
+            let _ = conn.read(&mut drain);
+        });
+
+        let got = http_get_localhost(port, "/json").expect("http_get_localhost");
+        assert_eq!(got, body);
         server.join().expect("server thread");
     }
 }
