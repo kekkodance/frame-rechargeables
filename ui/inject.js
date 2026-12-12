@@ -53,16 +53,67 @@
     return wpReq;
   }
 
+  function iterCandidateExports(req, factoryMatcher) {
+    const out = [];
+    if (req.c) {
+      for (const mod of Object.values(req.c)) {
+        const exp = mod && mod.exports;
+        if (exp && (typeof exp === "object" || typeof exp === "function")) {
+          out.push(exp);
+        }
+      }
+      return out;
+    }
+    if (!req.m) return out;
+    for (const [id, factory] of Object.entries(req.m)) {
+      if (typeof factory !== "function") continue;
+      let src = "";
+      try {
+        src = Function.prototype.toString.call(factory);
+      } catch (_) {
+        continue;
+      }
+      if (!factoryMatcher(src)) continue;
+      try {
+        const exp = req(id);
+        if (exp && (typeof exp === "object" || typeof exp === "function")) {
+          out.push(exp);
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
   function findReactAndJsx() {
     const req = captureWebpackRequire();
-    if (!req || !req.c) return false;
-    for (const mod of Object.values(req.c)) {
-      const exp = mod && mod.exports;
-      if (!exp || (typeof exp !== "object" && typeof exp !== "function")) continue;
-      if (!ReactMod && typeof exp.createElement === "function" && typeof exp.useState === "function" && typeof exp.useEffect === "function") {
+    if (!req || (!req.c && !req.m)) return false;
+
+    const candidates = iterCandidateExports(req, function (src) {
+      const isReact =
+        src.includes(".createElement=") &&
+        src.includes(".useState=") &&
+        src.includes(".useEffect=");
+      const isJsx =
+        (src.includes(".jsx=") && src.includes(".jsxs=")) ||
+        (src.includes("jsx:") && src.includes("jsxs:"));
+      return isReact || isJsx;
+    });
+
+    for (const exp of candidates) {
+      if (
+        !ReactMod &&
+        typeof exp.createElement === "function" &&
+        typeof exp.useState === "function" &&
+        typeof exp.useEffect === "function"
+      ) {
         ReactMod = exp;
       }
-      if (!JsxMod && typeof exp.jsx === "function" && typeof exp.jsxs === "function" && exp.Fragment) {
+      if (
+        !JsxMod &&
+        typeof exp.jsx === "function" &&
+        typeof exp.jsxs === "function" &&
+        exp.Fragment
+      ) {
         JsxMod = exp;
       }
       if (ReactMod && JsxMod) return true;
@@ -73,10 +124,18 @@
   function findDropdownItem() {
     if (DropdownItemComp) return DropdownItemComp;
     const req = captureWebpackRequire();
-    if (!req || !req.c) return null;
-    for (const mod of Object.values(req.c)) {
-      const exp = mod && mod.exports;
-      if (!exp || typeof exp !== "object") continue;
+    if (!req || (!req.c && !req.m)) return null;
+
+    const candidates = iterCandidateExports(req, function (src) {
+      return (
+        src.includes("dropDownControlRef") &&
+        src.includes("childrenContainerWidth") &&
+        src.includes("bottomSeparator")
+      );
+    });
+
+    for (const exp of candidates) {
+      if (typeof exp !== "object") continue;
       let keys;
       try {
         keys = Object.keys(exp);

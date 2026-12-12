@@ -895,6 +895,31 @@ fn run_session(ws_url: &str) -> io::Result<()> {
                     }
                 }
             }
+        } else if method == "Runtime.consoleAPICalled" {
+            if let Some(args) = msg
+                .get("params")
+                .and_then(|p| p.get("args"))
+                .and_then(Json::as_arr)
+            {
+                let first = args
+                    .first()
+                    .and_then(|a| a.get("value"))
+                    .and_then(Json::as_str);
+                if first == Some("[frame-rechargeables-ui]") {
+                    let parts: Vec<&str> = args
+                        .iter()
+                        .skip(1)
+                        .filter_map(|a| {
+                            a.get("value")
+                                .and_then(Json::as_str)
+                                .or_else(|| a.get("description").and_then(Json::as_str))
+                        })
+                        .collect();
+                    if !parts.is_empty() {
+                        log(&format!("[js] {}", parts.join(" ")));
+                    }
+                }
+            }
         } else if method == "Page.loadEventFired" || method == "Runtime.executionContextCreated" {
             let chem = read_chemistry();
             let expr = format!(
