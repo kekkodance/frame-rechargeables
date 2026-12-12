@@ -8,8 +8,31 @@ STEAMVR_DROPIN_DIR="${SYSTEMD_USER_DIR}/steamvr.service.d"
 STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
 UI_SERVICE="${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service"
 
+# ANSI colors (disabled if NO_COLOR is set or output is not a terminal)
+if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ -w /dev/tty ]; }; then
+    C_RESET="$(printf '\033[0m')"
+    C_BOLD="$(printf '\033[1m')"
+    C_GREEN="$(printf '\033[32m')"
+    C_YELLOW="$(printf '\033[33m')"
+    C_CYAN="$(printf '\033[36m')"
+else
+    C_RESET=""
+    C_BOLD=""
+    C_GREEN=""
+    C_YELLOW=""
+    C_CYAN=""
+fi
+
 log() {
-    printf '[frame-rechargeables] %s\n' "$1"
+    printf '%s[frame-rechargeables]%s %s\n' "${C_CYAN}${C_BOLD}" "$C_RESET" "$1"
+}
+
+ok() {
+    printf '%s[frame-rechargeables]%s %s%s%s\n' "${C_GREEN}${C_BOLD}" "$C_RESET" "$C_GREEN" "$1" "$C_RESET"
+}
+
+warn() {
+    printf '%s[frame-rechargeables]%s %s%s%s\n' "${C_YELLOW}${C_BOLD}" "$C_RESET" "$C_YELLOW" "$1" "$C_RESET"
 }
 
 systemctl_user() {
@@ -37,10 +60,25 @@ rm -rf "$CONFIG_DIR" "$INSTALL_DIR"
 systemctl_user daemon-reload 2>/dev/null || true
 systemctl_user reset-failed frame-rechargeables-ui.service 2>/dev/null || true
 
-if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
-    log "Restarting running steamvr.service to unload libframe_rechargeables.so..."
-    systemctl_user restart steamvr.service || true
-fi
-
-log "All traces of frame-rechargeables have been removed."
+printf '\n'
+ok "All traces of frame-rechargeables have been removed."
 log "Note: restart Steam (or reboot) to clear the injected Settings dropdown from memory."
+
+if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
+    printf '\n'
+    warn "SteamVR needs to restart to unload libframe_rechargeables.so."
+    printf '%sNote:%s Restarting SteamVR will briefly blank the headset display and close\n' "$C_BOLD" "$C_RESET"
+    printf 'this Desktop/Konsole session (similar to a quick reboot). This is normal.\n\n'
+    if [ "${FRAME_RECHARGEABLES_NO_RESTART:-0}" = "1" ]; then
+        log "Skipping SteamVR restart (FRAME_RECHARGEABLES_NO_RESTART=1)."
+    elif [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" = "1" ] || [ ! -r /dev/tty ]; then
+        log "Restarting steamvr.service..."
+        systemctl_user restart steamvr.service || true
+    else
+        trap 'printf "\n"; log "Skipped SteamVR restart. Reboot or restart SteamVR later to finish unloading."; exit 0' INT
+        printf '%sPress Enter to restart SteamVR now (or Ctrl+C to do it later)...%s ' "${C_YELLOW}${C_BOLD}" "$C_RESET"
+        read -r _ </dev/tty || true
+        log "Restarting steamvr.service..."
+        systemctl_user restart steamvr.service || true
+    fi
+fi

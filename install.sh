@@ -13,12 +13,39 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/frame-rechargeables"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
 STEAMVR_DROPIN_DIR="${SYSTEMD_USER_DIR}/steamvr.service.d"
 
+# ANSI colors (disabled if NO_COLOR is set or output is not a terminal)
+if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ -w /dev/tty ]; }; then
+    C_RESET="$(printf '\033[0m')"
+    C_BOLD="$(printf '\033[1m')"
+    C_DIM="$(printf '\033[2m')"
+    C_RED="$(printf '\033[31m')"
+    C_GREEN="$(printf '\033[32m')"
+    C_YELLOW="$(printf '\033[33m')"
+    C_CYAN="$(printf '\033[36m')"
+else
+    C_RESET=""
+    C_BOLD=""
+    C_DIM=""
+    C_RED=""
+    C_GREEN=""
+    C_YELLOW=""
+    C_CYAN=""
+fi
+
 log() {
-    printf '[frame-rechargeables] %s\n' "$1"
+    printf '%s[frame-rechargeables]%s %s\n' "${C_CYAN}${C_BOLD}" "$C_RESET" "$1"
+}
+
+ok() {
+    printf '%s[frame-rechargeables]%s %s%s%s\n' "${C_GREEN}${C_BOLD}" "$C_RESET" "$C_GREEN" "$1" "$C_RESET"
+}
+
+warn() {
+    printf '%s[frame-rechargeables]%s %s%s%s\n' "${C_YELLOW}${C_BOLD}" "$C_RESET" "$C_YELLOW" "$1" "$C_RESET"
 }
 
 die() {
-    printf '[frame-rechargeables] ERROR: %s\n' "$1" >&2
+    printf '%s[frame-rechargeables] ERROR:%s %s\n' "${C_RED}${C_BOLD}" "$C_RESET" "$1" >&2
     exit 1
 }
 
@@ -162,15 +189,30 @@ systemctl_user daemon-reload
 systemctl_user enable frame-rechargeables-ui.service
 systemctl_user restart frame-rechargeables-ui.service
 
-if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
-    log "Restarting running steamvr.service to load libframe_rechargeables.so..."
-    systemctl_user restart steamvr.service || true
-else
-    log "steamvr.service is not currently active; libframe_rechargeables.so will load automatically next time SteamVR starts."
-fi
-
 printf '\n'
-log "Installed successfully!"
-log "Current chemistry: $(cat "${CONFIG_DIR}/chemistry")"
-log "In the headset, open: Settings -> Controller -> Steam Frame Controllers (Details)"
-log "To uninstall completely: ${INSTALL_DIR}/uninstall.sh"
+ok "Installation complete!"
+log "Current chemistry: ${C_BOLD}$(cat "${CONFIG_DIR}/chemistry")${C_RESET}"
+log "In the headset, open: ${C_BOLD}Settings -> Controller -> Steam Frame Controllers (Details)${C_RESET}"
+log "To uninstall completely: ${C_DIM}${INSTALL_DIR}/uninstall.sh${C_RESET}"
+
+if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
+    printf '\n'
+    warn "SteamVR needs to restart to load libframe_rechargeables.so."
+    printf '%sNote:%s Restarting SteamVR will briefly blank the headset display and close\n' "$C_BOLD" "$C_RESET"
+    printf 'this Desktop/Konsole session (similar to a quick reboot). This is normal.\n\n'
+    if [ "${FRAME_RECHARGEABLES_NO_RESTART:-0}" = "1" ]; then
+        log "Skipping SteamVR restart (FRAME_RECHARGEABLES_NO_RESTART=1)."
+    elif [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" = "1" ] || [ ! -r /dev/tty ]; then
+        log "Restarting steamvr.service..."
+        systemctl_user restart steamvr.service || true
+    else
+        trap 'printf "\n"; log "Skipped SteamVR restart. Reboot or restart SteamVR later to apply."; rm -rf "$TMP_DIR"; exit 0' INT
+        printf '%sPress Enter to restart SteamVR now (or Ctrl+C to do it later)...%s ' "${C_YELLOW}${C_BOLD}" "$C_RESET"
+        read -r _ </dev/tty || true
+        log "Restarting steamvr.service..."
+        systemctl_user restart steamvr.service || true
+    fi
+else
+    printf '\n'
+    log "steamvr.service is not currently active; libframe_rechargeables.so will load next time SteamVR starts."
+fi
