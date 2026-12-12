@@ -78,12 +78,6 @@ case "$0" in
         ;;
 esac
 
-if [ "$VERSION" = "latest" ]; then
-    RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
-else
-    RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
-fi
-
 download_file() {
     url="$1"
     dst="$2"
@@ -96,7 +90,37 @@ download_file() {
     fi
 }
 
-log "Installing into ${INSTALL_DIR} (no rootfs changes required)"
+resolve_latest_version() {
+    latest_url="https://github.com/${REPO}/releases/latest"
+    resolved=""
+    if command -v curl >/dev/null 2>&1; then
+        eff="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
+        case "$eff" in
+            */releases/tag/*) resolved="${eff##*/}" ;;
+        esac
+    elif command -v wget >/dev/null 2>&1; then
+        resolved="$(wget --spider -S "$latest_url" 2>&1 \
+            | sed -n 's/^[[:space:]]*[Ll]ocation:.*\/releases\/tag\/\([^[:space:]]*\).*/\1/p' \
+            | tr -d '\r' | head -n 1 || true)"
+    fi
+    if [ -n "$resolved" ]; then
+        printf '%s' "$resolved"
+    fi
+}
+
+if [ "$VERSION" = "latest" ]; then
+    RESOLVED_VERSION="$(resolve_latest_version)"
+    if [ -n "$RESOLVED_VERSION" ]; then
+        VERSION="$RESOLVED_VERSION"
+        RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+    else
+        RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+    fi
+else
+    RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+fi
+
+log "Installing frame-rechargeables ${C_BOLD}${VERSION}${C_RESET} into ${INSTALL_DIR} (no rootfs changes required)"
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$SYSTEMD_USER_DIR" "$STEAMVR_DROPIN_DIR"
 
 # 1. Obtain libframe_rechargeables.so
@@ -190,7 +214,7 @@ systemctl_user enable frame-rechargeables-ui.service
 systemctl_user restart frame-rechargeables-ui.service
 
 printf '\n'
-ok "Installation complete!"
+ok "Installed frame-rechargeables ${VERSION} successfully!"
 log "Current chemistry: ${C_BOLD}$(cat "${CONFIG_DIR}/chemistry")${C_RESET}"
 log "In the headset, open: ${C_BOLD}Settings -> Controller -> Steam Frame Controllers (Details)${C_RESET}"
 log "To uninstall completely: ${C_DIM}${INSTALL_DIR}/uninstall.sh${C_RESET}"
