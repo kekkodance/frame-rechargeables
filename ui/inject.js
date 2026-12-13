@@ -509,7 +509,7 @@
     }
     if (
       src.includes("#Settings_Controller_Battery") &&
-      src.includes("IndividualSteamFrameController")
+      (src.includes("bIsLeftController") || src.includes("IndividualSteamFrameController"))
     ) {
       const wrapped = makeWrappedFrameBattery(type);
       wrappedMap.set(type, wrapped);

@@ -1001,7 +1001,7 @@ mod tests {
         let script = INJECT_JS_TEMPLATE.replace("__INITIAL_CHEMISTRY__", "nimh");
         assert!(!script.contains("__INITIAL_CHEMISTRY__"));
         assert!(script.contains("#Settings_Controller_Battery"));
-        assert!(script.contains("IndividualSteamFrameController"));
+        assert!(script.contains("bIsLeftController"));
         assert!(script.contains("dropDownControlRef"));
         assert!(script.contains("Battery Chemistry"));
     }
