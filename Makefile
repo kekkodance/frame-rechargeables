@@ -8,7 +8,7 @@ AARCH64_CPU_FLAG := $(shell $(AARCH64_CC) -mcpu=cortex-a720 -x c -c /dev/null -o
 AARCH64_CFLAGS := $(COMMON_CFLAGS) $(AARCH64_CPU_FLAG)
 LDFLAGS ?= -shared -Wl,--as-needed -Wl,--gc-sections -Wl,-O1 -Wl,-z,max-page-size=4096 -Wl,--strip-all -lpthread -ldl -lm
 
-.PHONY: all aarch64 aarch64-zig test clean
+.PHONY: all aarch64 aarch64-driver aarch64-ui aarch64-zig test clean
 
 all: dist/libframe_rechargeables.so dist/frame-rechargeables-ui
 
@@ -22,8 +22,12 @@ dist/frame-rechargeables-ui: ui/Cargo.toml ui/src/main.rs ui/inject.js | dist
 	cd ui && cargo build --release
 	cp ui/target/release/frame-rechargeables-ui $@
 
-aarch64: | dist
+aarch64: aarch64-driver aarch64-ui
+
+aarch64-driver: | dist
 	$(AARCH64_CC) $(AARCH64_CFLAGS) -o dist/libframe_rechargeables.so driver/frame_rechargeables.c $(LDFLAGS)
+
+aarch64-ui: | dist
 	cd ui && cargo build --release --target aarch64-unknown-linux-musl
 	cp ui/target/aarch64-unknown-linux-musl/release/frame-rechargeables-ui dist/frame-rechargeables-ui
 

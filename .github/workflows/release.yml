@@ -25,20 +25,36 @@ jobs:
             echo "Synced ui/Cargo.toml and ui/Cargo.lock to ${VER}"
           fi
 
-      - name: Install aarch64 C cross-compiler
+      - name: Install cross-toolchains and run tests in parallel
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          (sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross) > /tmp/apt.log 2>&1 &
+          pid_apt=$!
 
-      - name: Install Rust aarch64-unknown-linux-musl target
-        run: rustup target add aarch64-unknown-linux-musl
+          rustup target add aarch64-unknown-linux-musl > /tmp/rustup.log 2>&1 &
+          pid_rustup=$!
 
-      - name: Run lints and unit tests
-        run: make test
+          make test > /tmp/test.log 2>&1 &
+          pid_test=$!
+
+          rc=0
+          wait "$pid_apt" || { echo "::error::apt-get install failed"; rc=1; }
+          wait "$pid_rustup" || { echo "::error::rustup target add failed"; rc=1; }
+          wait "$pid_test" || { echo "::error::make test failed"; rc=1; }
+
+          echo "::group::apt-get output"
+          cat /tmp/apt.log
+          echo "::endgroup::"
+          echo "::group::rustup output"
+          cat /tmp/rustup.log
+          echo "::endgroup::"
+          echo "::group::make test output"
+          cat /tmp/test.log
+          echo "::endgroup::"
+          exit "$rc"
 
       - name: Build optimized aarch64 artifacts
         run: |
-          make aarch64
+          make -j2 aarch64
           file dist/libframe_rechargeables.so dist/frame-rechargeables-ui
           readelf -Ws dist/libframe_rechargeables.so || true
           readelf -d dist/libframe_rechargeables.so | grep NEEDED
