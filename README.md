@@ -62,3 +62,12 @@ make aarch64
 make aarch64-zig
 ```
 
+## License
+
+**All Rights Reserved.**
+
+Copyright © 2026 [kekkodance](https://github.com/kekkodance)
+
+The source code in this repository is made publicly available for **viewing purposes only**. No license is granted to copy, modify, distribute, sublicense, or use this code in any project, commercial or non-commercial, _without explicit written permission from the author._
+
+Per [GitHub's Terms of Service](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#5-license-grant-to-other-users), you are permitted to view and fork this repository solely for the purpose of submitting Pull Requests or contributing back to **this** upstream project.
