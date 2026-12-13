@@ -2,9 +2,9 @@
  * inject.js - Injects a native "Battery Chemistry" (Alkaline / Ni-MH) dropdown
  * into Steam Frame's Settings -> Controller -> Steam Frame Controllers page.
  *
- * Uses zero hardcoded Webpack module IDs or CSS hashes. Discovers React,
- * react/jsx-runtime, Steam's native DropdownItem, and the Frame controller
- * battery row dynamically at runtime.
+ * Supports both Webpack-based SteamUI (window.webpackChunksteamui) and
+ * Vite/ESM-based SteamUI (<script type="module"> / <link rel="modulepreload">).
+ * Uses zero hardcoded module IDs, chunk hashes, or CSS hashes.
  */
 (function () {
   "use strict";
@@ -37,9 +37,37 @@
   const LOG = "[frame-rechargeables-ui]";
   let wpReq = null;
   let ReactMod = null;
-  let JsxMod = null;
   let DropdownItemComp = null;
   let SafeBoundaryComp = null;
+  let esmScanPromise = null;
+
+  const patchedJsxMods = new WeakSet();
+  const checkedFns = new WeakSet();
+  const wrappedMap = new WeakMap();
+  const knownEsmUrls = new Set();
+  const scannedEsmUrls = new Set();
+  const dropdownWaiters = new Set();
+
+  function recordEsmUrl(u) {
+    const origin = window.location.origin;
+    if (u && u.startsWith(origin + "/") && u.includes(".js") && !u.includes("/localization/")) {
+      knownEsmUrls.add(u);
+    }
+  }
+
+  try {
+    if (typeof performance !== "undefined" && typeof performance.setResourceTimingBufferSize === "function") {
+      performance.setResourceTimingBufferSize(2000);
+    }
+    if (typeof PerformanceObserver === "function") {
+      const obs = new PerformanceObserver(function (list) {
+        for (const entry of list.getEntries()) {
+          recordEsmUrl(entry && entry.name);
+        }
+      });
+      obs.observe({ type: "resource", buffered: true });
+    }
+  } catch (_) {}
 
   function captureWebpackRequire() {
     if (wpReq) return wpReq;
@@ -53,7 +81,74 @@
     return wpReq;
   }
 
-  function iterCandidateExports(req, factoryMatcher) {
+  function isReactObject(exp) {
+    return (
+      exp &&
+      (typeof exp === "object" || typeof exp === "function") &&
+      typeof exp.createElement === "function" &&
+      typeof exp.useState === "function" &&
+      typeof exp.useEffect === "function"
+    );
+  }
+
+  function isJsxRuntimeObject(exp) {
+    if (!exp || typeof exp !== "object") return false;
+    if (typeof exp.jsx === "function" && typeof exp.jsxs === "function") return true;
+    if (typeof exp.jsx === "function" && Object.keys(exp).length === 1) return true;
+    return false;
+  }
+
+  function isDropdownItemFn(v) {
+    if (typeof v !== "function") return false;
+    let src = "";
+    try {
+      src = Function.prototype.toString.call(v);
+    } catch (_) {
+      return false;
+    }
+    return (
+      src.includes("dropDownControlRef") &&
+      src.includes("childrenContainerWidth") &&
+      src.includes("bottomSeparator")
+    );
+  }
+
+  function setDropdownItem(fn) {
+    if (DropdownItemComp) return;
+    DropdownItemComp = fn;
+    console.log(LOG, "Found native DropdownItem component");
+    for (const cb of dropdownWaiters) {
+      try {
+        cb(fn);
+      } catch (_) {}
+    }
+    dropdownWaiters.clear();
+  }
+
+  function inspectExportsForDropdown(exp) {
+    if (DropdownItemComp || !exp || typeof exp !== "object") return false;
+    let keys;
+    try {
+      keys = Object.keys(exp);
+    } catch (_) {
+      return false;
+    }
+    for (const k of keys) {
+      let v;
+      try {
+        v = exp[k];
+      } catch (_) {
+        continue;
+      }
+      if (isDropdownItemFn(v)) {
+        setDropdownItem(v);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function iterWebpackCandidateExports(req, factoryMatcher) {
     const out = [];
     if (req.c) {
       for (const mod of Object.values(req.c)) {
@@ -84,11 +179,63 @@
     return out;
   }
 
-  function findReactAndJsx() {
+  function setModuleProp(obj, key, val) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      if (desc && !desc.writable && !desc.set) {
+        if (!desc.configurable) return false;
+        Object.defineProperty(obj, key, {
+          value: val,
+          writable: true,
+          enumerable: desc.enumerable !== false,
+          configurable: true,
+        });
+        return true;
+      }
+      obj[key] = val;
+      return obj[key] === val;
+    } catch (err) {
+      console.error(LOG, "Failed to patch jsx-runtime." + key + ":", err);
+      return false;
+    }
+  }
+
+  function patchJsxRuntime(jsxMod) {
+    if (!isJsxRuntimeObject(jsxMod) || patchedJsxMods.has(jsxMod)) return false;
+
+    const origJsx = jsxMod.jsx;
+    const origJsxs = jsxMod.jsxs;
+    if (origJsx && origJsx.__frameRechargeablesPatched) {
+      patchedJsxMods.add(jsxMod);
+      return true;
+    }
+
+    function patchedJsx(type, props, key) {
+      return origJsx(maybeWrapType(type), props, key);
+    }
+    patchedJsx.__frameRechargeablesPatched = true;
+
+    let ok = setModuleProp(jsxMod, "jsx", patchedJsx);
+    if (typeof origJsxs === "function") {
+      function patchedJsxs(type, props, key) {
+        return origJsxs(maybeWrapType(type), props, key);
+      }
+      patchedJsxs.__frameRechargeablesPatched = true;
+      ok = setModuleProp(jsxMod, "jsxs", patchedJsxs) && ok;
+    }
+
+    if (ok) {
+      patchedJsxMods.add(jsxMod);
+      console.log(LOG, "Installed jsx-runtime hook (chemistry=" + window.__frameRechargeablesChemistry + ")");
+    }
+    return ok;
+  }
+
+  function tryWebpackHook() {
     const req = captureWebpackRequire();
     if (!req || (!req.c && !req.m)) return false;
 
-    const candidates = iterCandidateExports(req, function (src) {
+    const candidates = iterWebpackCandidateExports(req, function (src) {
       const isReact =
         src.includes(".createElement=") &&
         src.includes(".useState=") &&
@@ -99,75 +246,133 @@
       return isReact || isJsx;
     });
 
+    let hookedAny = false;
     for (const exp of candidates) {
-      if (
-        !ReactMod &&
-        typeof exp.createElement === "function" &&
-        typeof exp.useState === "function" &&
-        typeof exp.useEffect === "function"
-      ) {
+      if (!ReactMod && isReactObject(exp)) {
         ReactMod = exp;
       }
-      if (
-        !JsxMod &&
-        typeof exp.jsx === "function" &&
-        typeof exp.jsxs === "function" &&
-        exp.Fragment
-      ) {
-        JsxMod = exp;
+      if (isJsxRuntimeObject(exp)) {
+        if (patchJsxRuntime(exp)) hookedAny = true;
       }
-      if (ReactMod && JsxMod) return true;
     }
-    return !!(ReactMod && JsxMod);
+    return !!(ReactMod && hookedAny);
   }
 
-  function findDropdownItem() {
+  function findDropdownItemSync() {
     if (DropdownItemComp) return DropdownItemComp;
     const req = captureWebpackRequire();
-    if (!req || (!req.c && !req.m)) return null;
+    if (req && (req.c || req.m)) {
+      const candidates = iterWebpackCandidateExports(req, function (src) {
+        return (
+          src.includes("dropDownControlRef") &&
+          src.includes("childrenContainerWidth") &&
+          src.includes("bottomSeparator")
+        );
+      });
+      for (const exp of candidates) {
+        if (inspectExportsForDropdown(exp)) return DropdownItemComp;
+      }
+    }
+    return DropdownItemComp;
+  }
 
-    const candidates = iterCandidateExports(req, function (src) {
-      return (
-        src.includes("dropDownControlRef") &&
-        src.includes("childrenContainerWidth") &&
-        src.includes("bottomSeparator")
-      );
-    });
+  function collectEsmUrls() {
+    try {
+      const nodes = document.querySelectorAll('link[rel="modulepreload"][href], script[type="module"][src]');
+      for (const node of nodes) {
+        recordEsmUrl(node.href || node.src);
+      }
+    } catch (_) {}
 
-    for (const exp of candidates) {
-      if (typeof exp !== "object") continue;
+    try {
+      const entries = performance.getEntriesByType("resource");
+      for (const entry of entries) {
+        recordEsmUrl(entry && entry.name);
+      }
+    } catch (_) {}
+
+    return Array.from(knownEsmUrls);
+  }
+
+  async function scanEsmModules(wantDropdownOnly) {
+    const urls = collectEsmUrls();
+    let hookedAny = false;
+
+    for (const url of urls) {
+      if (wantDropdownOnly && DropdownItemComp) break;
+      if (scannedEsmUrls.has(url)) continue;
+      scannedEsmUrls.add(url);
+
+      let mod;
+      try {
+        mod = await import(url);
+      } catch (_) {
+        continue;
+      }
+      if (!mod || typeof mod !== "object") continue;
+
+      if (!DropdownItemComp) {
+        inspectExportsForDropdown(mod);
+        if (mod.default) inspectExportsForDropdown(mod.default);
+      }
+
       let keys;
       try {
-        keys = Object.keys(exp);
+        keys = Object.keys(mod);
       } catch (_) {
         continue;
       }
       for (const k of keys) {
-        let v;
+        let exp;
         try {
-          v = exp[k];
+          exp = mod[k];
         } catch (_) {
           continue;
         }
-        if (typeof v !== "function") continue;
-        let src = "";
-        try {
-          src = Function.prototype.toString.call(v);
-        } catch (_) {
-          continue;
-        }
-        if (
-          src.includes("dropDownControlRef") &&
-          src.includes("childrenContainerWidth") &&
-          src.includes("bottomSeparator")
-        ) {
-          DropdownItemComp = v;
-          console.log(LOG, "Found native DropdownItem component");
-          return DropdownItemComp;
+        if (typeof exp === "function") {
+          let src = "";
+          try {
+            src = Function.prototype.toString.call(exp);
+          } catch (_) {
+            continue;
+          }
+          if (src.includes("={exports:{}}).exports,")) {
+            let cjs;
+            try {
+              cjs = exp();
+            } catch (_) {
+              continue;
+            }
+            if (!ReactMod && isReactObject(cjs)) {
+              ReactMod = cjs;
+            }
+            if (isJsxRuntimeObject(cjs)) {
+              if (patchJsxRuntime(cjs)) hookedAny = true;
+            }
+            if (!DropdownItemComp) {
+              inspectExportsForDropdown(cjs);
+            }
+          }
+        } else if (exp && typeof exp === "object") {
+          if (!ReactMod && isReactObject(exp)) {
+            ReactMod = exp;
+          }
+          if (isJsxRuntimeObject(exp)) {
+            if (patchJsxRuntime(exp)) hookedAny = true;
+          }
         }
       }
     }
-    return null;
+
+    return !!(ReactMod && hookedAny);
+  }
+
+  function triggerEsmScan(wantDropdownOnly) {
+    if (esmScanPromise) return esmScanPromise;
+    esmScanPromise = scanEsmModules(wantDropdownOnly).finally(function () {
+      esmScanPromise = null;
+    });
+    return esmScanPromise;
   }
 
   function setChemistry(next) {
@@ -217,7 +422,32 @@
   }
 
   function BatteryChemistryRow(props) {
-    const DropdownItem = findDropdownItem();
+    const initial = findDropdownItemSync();
+    const stateTuple = ReactMod.useState(function () {
+      return initial;
+    });
+    const DropdownItem = stateTuple[0] || DropdownItemComp;
+    const setLocalDropdown = stateTuple[1];
+
+    ReactMod.useEffect(function () {
+      if (DropdownItemComp) {
+        setLocalDropdown(function () {
+          return DropdownItemComp;
+        });
+        return;
+      }
+      const onFound = function (fn) {
+        setLocalDropdown(function () {
+          return fn;
+        });
+      };
+      dropdownWaiters.add(onFound);
+      triggerEsmScan(true);
+      return function () {
+        dropdownWaiters.delete(onFound);
+      };
+    }, []);
+
     if (!DropdownItem || !ReactMod) return null;
 
     return ReactMod.createElement(DropdownItem, {
@@ -264,87 +494,60 @@
     };
   }
 
-  function installJsxHook() {
-    if (!findReactAndJsx()) return false;
+  function maybeWrapType(type) {
+    if (typeof type !== "function") return type;
+    const existing = wrappedMap.get(type);
+    if (existing) return existing;
+    if (checkedFns.has(type)) return type;
+    checkedFns.add(type);
 
-    const origJsx = JsxMod.jsx;
-    const origJsxs = JsxMod.jsxs;
-    if (!origJsx || origJsx.__frameRechargeablesPatched) return true;
-
-    const checkedFns = new WeakSet();
-    const wrappedMap = new WeakMap();
-
-    function maybeWrapType(type) {
-      if (typeof type !== "function") return type;
-      const existing = wrappedMap.get(type);
-      if (existing) return existing;
-      if (checkedFns.has(type)) return type;
-      checkedFns.add(type);
-
-      let src = "";
-      try {
-        src = Function.prototype.toString.call(type);
-      } catch (_) {
-        return type;
-      }
-      if (
-        src.includes("#Settings_Controller_Battery") &&
-        src.includes("IndividualSteamFrameController")
-      ) {
-        const wrapped = makeWrappedFrameBattery(type);
-        wrappedMap.set(type, wrapped);
-        wrappedMap.set(wrapped, wrapped);
-        checkedFns.add(wrapped);
-        console.log(LOG, "Hooked Steam Frame controller Battery settings component");
-        return wrapped;
-      }
+    let src = "";
+    try {
+      src = Function.prototype.toString.call(type);
+    } catch (_) {
       return type;
     }
-
-    function patchedJsx(type, props, key) {
-      return origJsx(maybeWrapType(type), props, key);
+    if (
+      src.includes("#Settings_Controller_Battery") &&
+      src.includes("IndividualSteamFrameController")
+    ) {
+      const wrapped = makeWrappedFrameBattery(type);
+      wrappedMap.set(type, wrapped);
+      wrappedMap.set(wrapped, wrapped);
+      checkedFns.add(wrapped);
+      console.log(LOG, "Hooked Steam Frame controller Battery settings component");
+      return wrapped;
     }
-    function patchedJsxs(type, props, key) {
-      return origJsxs(maybeWrapType(type), props, key);
-    }
-    patchedJsx.__frameRechargeablesPatched = true;
-    patchedJsxs.__frameRechargeablesPatched = true;
-
-    function setModuleProp(obj, key, val) {
-      try {
-        const desc = Object.getOwnPropertyDescriptor(obj, key);
-        if (desc && !desc.writable && !desc.set) {
-          if (!desc.configurable) return false;
-          Object.defineProperty(obj, key, {
-            value: val,
-            writable: true,
-            enumerable: desc.enumerable !== false,
-            configurable: true,
-          });
-          return true;
-        }
-        obj[key] = val;
-        return obj[key] === val;
-      } catch (err) {
-        console.error(LOG, "Failed to patch jsx-runtime." + key + ":", err);
-        return false;
-      }
-    }
-
-    if (!setModuleProp(JsxMod, "jsx", patchedJsx) || !setModuleProp(JsxMod, "jsxs", patchedJsxs)) {
-      return false;
-    }
-    console.log(LOG, "Installed jsx-runtime hook (chemistry=" + window.__frameRechargeablesChemistry + ")");
-    return true;
+    return type;
   }
 
-  if (!installJsxHook()) {
+  let installed = false;
+  async function attemptInstall() {
+    if (installed) return true;
+    if (tryWebpackHook()) {
+      installed = true;
+      return true;
+    }
+    if (await triggerEsmScan(false)) {
+      installed = true;
+      return true;
+    }
+    return false;
+  }
+
+  attemptInstall().then(function (ok) {
+    if (ok) return;
     let attempts = 0;
     const timer = setInterval(function () {
       attempts++;
-      if (installJsxHook() || attempts > 120) {
-        clearInterval(timer);
-      }
+      attemptInstall().then(function (done) {
+        if (done || attempts > 120) {
+          clearInterval(timer);
+          if (!done) {
+            console.warn(LOG, "Timed out waiting for SteamUI React/jsx-runtime");
+          }
+        }
+      });
     }, 500);
-  }
+  });
 })();
