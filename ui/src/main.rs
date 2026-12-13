@@ -944,7 +944,8 @@ fn main() {
     }
 
     log(&format!(
-        "Starting UI injector daemon (CDP {}:{}, config {})",
+        "Starting UI injector daemon v{} (CDP {}:{}, config {})",
+        env!("CARGO_PKG_VERSION"),
         CDP_HOST,
         port,
         config_file().display()

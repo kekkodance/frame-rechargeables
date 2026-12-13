@@ -6,7 +6,7 @@ COMMON_CFLAGS := -Os -flto -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
 CFLAGS ?= $(COMMON_CFLAGS)
 AARCH64_CPU_FLAG := $(shell $(AARCH64_CC) -mcpu=cortex-a720 -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mcpu=cortex-a720 || echo -march=armv9-a)
 AARCH64_CFLAGS := $(COMMON_CFLAGS) $(AARCH64_CPU_FLAG)
-LDFLAGS ?= -shared -Wl,--as-needed -Wl,--gc-sections -Wl,-O1 -Wl,--strip-all -lpthread -ldl -lm
+LDFLAGS ?= -shared -Wl,--as-needed -Wl,--gc-sections -Wl,-O1 -Wl,-z,max-page-size=4096 -Wl,--strip-all -lpthread -ldl -lm
 
 .PHONY: all aarch64 aarch64-zig test clean
 

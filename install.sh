@@ -138,7 +138,7 @@ elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/driver/frame_rechargeables.c" ]
     fi
     gcc -Os -flto "$CPU_FLAG" -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
         -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables \
-        -shared -Wl,--as-needed -Wl,--gc-sections -Wl,-O1 -Wl,--strip-all \
+        -shared -Wl,--as-needed -Wl,--gc-sections -Wl,-O1 -Wl,-z,max-page-size=4096 -Wl,--strip-all \
         -o "${TMP_DIR}/libframe_rechargeables.so" \
         "${SCRIPT_DIR}/driver/frame_rechargeables.c" \
         -lpthread -ldl -lm

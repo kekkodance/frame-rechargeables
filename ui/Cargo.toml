@@ -1,6 +1,6 @@
 [package]
 name = "frame-rechargeables-ui"
-version = "0.1.0"
+version = "0.1.4"
 edition = "2021"
 description = "Standalone Steam Frame System Settings UI injector for Ni-MH controller battery calibration"
 
