@@ -13,6 +13,9 @@ Fixes Steam Frame's controller battery percentage reporting for rechargeable Ni-
 - **Update-resistant**: hooks only the frozen OpenVR `IVRProperties_001` ABI and dynamically locates Steam's React components
 - **Live switching**: flipping Alkaline ↔ Ni-MH updates battery percentages immediately without restarting SteamVR
 
+> [!WARNING]  
+> This tool is ***not*** intended to be used with **Li-Ion 1.5V** rechargeable batteries, as those will report correctly <ins>by themselves.</ins>
+
 ## Install
 
 Open **Konsole** on your Steam Frame, and type in:
