@@ -25,41 +25,13 @@ jobs:
             echo "Synced ui/Cargo.toml and ui/Cargo.lock to ${VER}"
           fi
 
-      - name: Detect toolchain versions for cache keys
-        id: meta
-        run: |
-          echo "rustc=$(rustc --version | tr ' ' '_')" >> "$GITHUB_OUTPUT"
-          echo "os=$(. /etc/os-release && echo "${ID}-${VERSION_ID}")" >> "$GITHUB_OUTPUT"
-
-      - name: Cache apt packages for aarch64 cross-compiler
-        uses: actions/cache@v6
-        with:
-          path: ~/apt-cache
-          key: ${{ steps.meta.outputs.os }}-apt-arm64-gcc-v1
-
       - name: Install aarch64 C cross-compiler
         run: |
-          mkdir -p "$HOME/apt-cache/partial"
           sudo apt-get update
-          sudo apt-get -o dir::cache::archives="$HOME/apt-cache" install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-          sudo rm -f "$HOME/apt-cache/lock"
-          sudo chmod -R a+rX "$HOME/apt-cache"
-
-      - name: Cache Rust musl target and build directory
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.rustup/toolchains/*/lib/rustlib/aarch64-unknown-linux-musl
-            ui/target
-          key: ${{ steps.meta.outputs.os }}-${{ steps.meta.outputs.rustc }}-cargo-${{ hashFiles('ui/Cargo.toml', 'ui/Cargo.lock', 'ui/.cargo/config.toml', 'ui/src/main.rs', 'ui/inject.js') }}
-          restore-keys: |
-            ${{ steps.meta.outputs.os }}-${{ steps.meta.outputs.rustc }}-cargo-
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Install Rust aarch64-unknown-linux-musl target
-        run: |
-          if [ ! -d "$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-musl/lib" ]; then
-            rustup target add aarch64-unknown-linux-musl
-          fi
+        run: rustup target add aarch64-unknown-linux-musl
 
       - name: Run lints and unit tests
         run: make test
