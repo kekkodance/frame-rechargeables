@@ -57,7 +57,7 @@ jobs:
 
       - name: Install Rust aarch64-unknown-linux-musl target
         run: |
-          if ! rustup target list --installed | grep -qx aarch64-unknown-linux-musl; then
+          if [ ! -d "$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-musl/lib" ]; then
             rustup target add aarch64-unknown-linux-musl
           fi
 
