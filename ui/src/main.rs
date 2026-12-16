@@ -1329,7 +1329,7 @@ fn spawn_update_checker(state: Arc<SharedUpdateState>) {
     });
 }
 
-fn run_verified_update(tag: &str) -> Result<(), String> {
+fn run_verified_update(tag: &str, tx: &mpsc::Sender<(String, String)>) -> Result<(), String> {
     static UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
     let repo = update_repo();
@@ -1406,12 +1406,18 @@ fn run_verified_update(tag: &str) -> Result<(), String> {
         return Err("SHA-256 verification failed for install.sh".to_string());
     }
 
+    let _ = tx.send(("installing".to_string(), tag.to_string()));
+
     // Launch install.sh in a transient systemd user unit outside frame-rechargeables-ui.service's
     // cgroup so stopping this service during upgrade does not kill the installer mid-flight.
+    // Using --wait without --pty/--pipe waits over D-Bus without tying the transient unit's
+    // lifetime to this process: if install.sh fails before stopping our service we catch the
+    // exact failure; if it succeeds it stops our service and finishes cleanly on its own.
     let unit_name = format!("frame-rechargeables-updater-{}-{}", std::process::id(), seq);
     let mut cmd = Command::new("systemd-run");
     cmd.args([
         "--user",
+        "--wait",
         &format!("--unit={}", unit_name),
         "--collect",
         &format!("--setenv=FRAME_RECHARGEABLES_REPO={}", repo),
@@ -1420,15 +1426,19 @@ fn run_verified_update(tag: &str) -> Result<(), String> {
         "--setenv=NO_COLOR=1",
         "/bin/sh",
         "-c",
-        "trap 'rm -rf \"$1\"' EXIT; exec /bin/sh \"$2\"",
+        "trap 'rm -rf \"$1\"' EXIT; /bin/sh \"$2\"",
         "_",
     ])
     .arg(&tmp_dir)
     .arg(&install_path);
 
     if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
-        if !xdg.is_empty() && env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default().is_empty() {
-            cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", xdg));
+        let bus = format!("{}/bus", xdg);
+        if !xdg.is_empty()
+            && Path::new(&bus).exists()
+            && env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default().is_empty()
+        {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", bus));
         }
     }
 
@@ -1440,7 +1450,7 @@ fn run_verified_update(tag: &str) -> Result<(), String> {
         cleanup_tmp(&tmp_dir);
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("systemd-run exited with {}", out.status)
+            format!("update installer failed ({})", out.status)
         } else {
             stderr
         });
@@ -1615,22 +1625,13 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
                     }
                 } else if name == Some(BINDING_APPLY_UPDATE) {
                     if let Some(requested_tag) = payload {
-                        let expected = update_state
-                            .available
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.clone());
-                        let valid = expected
-                            .as_ref()
-                            .map(|u| u.tag == requested_tag && is_valid_release_tag(requested_tag))
-                            .unwrap_or(false);
-                        if !valid {
-                            log(&format!("Ignoring unexpected update request: {}", requested_tag));
+                        if !is_valid_release_tag(requested_tag) {
+                            log(&format!("Ignoring invalid update tag: {}", requested_tag));
                             push_update_status(
                                 &mut ws,
                                 &mut next_id,
                                 "error",
-                                "Requested update version is no longer valid.",
+                                "Invalid update tag.",
                             )?;
                         } else if update_state
                             .updating
@@ -1641,15 +1642,43 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
                             let tx = update_status_tx.clone();
                             let state_clone = Arc::clone(update_state);
                             log(&format!("Starting verified update to {}", tag_owned));
-                            thread::spawn(move || match run_verified_update(&tag_owned) {
-                                Ok(()) => {
-                                    log(&format!("Updater unit started for {}", tag_owned));
-                                    let _ = tx.send(("started".to_string(), tag_owned));
+                            thread::spawn(move || {
+                                // Confirm requested tag matches our cached update, or refresh on demand
+                                // if the daemon restarted while the notification sat in the QAM tray.
+                                let mut expected = state_clone
+                                    .available
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone());
+                                if expected.as_ref().map(|u| u.tag.as_str()) != Some(tag_owned.as_str()) {
+                                    if let Ok(Some(fresh)) = check_for_update() {
+                                        if let Ok(mut g) = state_clone.available.lock() {
+                                            *g = Some(fresh.clone());
+                                        }
+                                        expected = Some(fresh);
+                                    }
                                 }
-                                Err(e) => {
-                                    log(&format!("Update to {} failed: {}", tag_owned, e));
+                                if expected.as_ref().map(|u| u.tag.as_str()) != Some(tag_owned.as_str()) {
+                                    log(&format!("Rejecting unverified update request: {}", tag_owned));
                                     state_clone.updating.store(false, Ordering::SeqCst);
-                                    let _ = tx.send(("error".to_string(), e));
+                                    let _ = tx.send((
+                                        "error".to_string(),
+                                        "Requested update version is no longer available.".to_string(),
+                                    ));
+                                    return;
+                                }
+
+                                match run_verified_update(&tag_owned, &tx) {
+                                    Ok(()) => {
+                                        log(&format!("Update to {} completed", tag_owned));
+                                        state_clone.updating.store(false, Ordering::SeqCst);
+                                        let _ = tx.send(("complete".to_string(), tag_owned));
+                                    }
+                                    Err(e) => {
+                                        log(&format!("Update to {} failed: {}", tag_owned, e));
+                                        state_clone.updating.store(false, Ordering::SeqCst);
+                                        let _ = tx.send(("error".to_string(), e));
+                                    }
                                 }
                             });
                         }

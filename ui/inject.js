@@ -724,9 +724,22 @@
     );
   }
 
+  function removeOurUpdateFromTray() {
+    try {
+      const store = window.NotificationStore;
+      if (store && Array.isArray(store.m_rgNotificationTray) && typeof store.RemoveGroupFromTray === "function") {
+        const stale = store.m_rgNotificationTray.filter(function (g) {
+          return g && g.notifications && g.notifications[0] && g.notifications[0].__frameRechargeablesUpdate;
+        });
+        for (const g of stale) {
+          store.RemoveGroupFromTray(g);
+        }
+      }
+    } catch (_) {}
+  }
+
   function UpdateConfirmModal(props) {
     const info = props.info;
-    const group = props.group;
     const closeModal = props.closeModal;
 
     const phaseTuple = ReactMod.useState("confirm");
@@ -737,20 +750,22 @@
     const errorMsg = errTuple[0];
     const setErrorMsg = errTuple[1];
 
+    const updatingRef = ReactMod.useRef(false);
+
     ReactMod.useEffect(function () {
       const onStatus = function (status, msg) {
-        if (status === "started") {
-          try {
-            if (group && window.NotificationStore && typeof window.NotificationStore.RemoveGroupFromTray === "function") {
-              window.NotificationStore.RemoveGroupFromTray(group);
-            }
-          } catch (_) {}
+        if (status === "installing" || status === "started") {
+          updatingRef.current = true;
           setPhase("installing");
         } else if (status === "complete") {
-          if (typeof closeModal === "function") {
-            closeModal();
+          if (updatingRef.current || msg === info.latestTag) {
+            removeOurUpdateFromTray();
+            if (typeof closeModal === "function") {
+              closeModal();
+            }
           }
         } else if (status === "error") {
+          updatingRef.current = false;
           setErrorMsg(msg || "Update failed.");
           setPhase("error");
         }
@@ -759,7 +774,7 @@
       return function () {
         updateStatusListeners.delete(onStatus);
       };
-    }, [closeModal, group]);
+    }, [closeModal, info.latestTag]);
 
     ReactMod.useEffect(function () {
       return function () {
@@ -807,15 +822,18 @@
       strOKButtonText: "Update Now",
       strCancelButtonText: "Later",
       onOK: function () {
+        updatingRef.current = true;
         setPhase("updating");
         try {
           if (typeof window.__frameRechargeablesApplyUpdate === "function") {
             window.__frameRechargeablesApplyUpdate(info.latestTag);
           } else {
+            updatingRef.current = false;
             setErrorMsg("Updater host binding is not available.");
             setPhase("error");
           }
         } catch (err) {
+          updatingRef.current = false;
           setErrorMsg(String(err));
           setPhase("error");
         }
@@ -823,7 +841,7 @@
     });
   }
 
-  function openUpdateModal(info, group, ev) {
+  function openUpdateModal(info, ev) {
     if (modalOpen || !ReactMod) return;
     modalOpen = true;
     const ownerWindow = getModalOwnerWindow(ev);
@@ -836,15 +854,16 @@
         }
         const modalEl = ReactMod.createElement(UpdateConfirmModal, {
           info: info,
-          group: group,
         });
-        ShowModalFn(modalEl, ownerWindow, {
-          strTitle: "Update frame-rechargeables",
-          bNeverPopOut: true,
-          fnOnClose: function () {
-            modalOpen = false;
-          },
-        });
+        return Promise.resolve(
+          ShowModalFn(modalEl, ownerWindow, {
+            strTitle: "Update frame-rechargeables",
+            bNeverPopOut: true,
+            fnOnClose: function () {
+              modalOpen = false;
+            },
+          })
+        );
       })
       .catch(function (err) {
         modalOpen = false;
@@ -858,13 +877,16 @@
       const group = props && props.group;
       const notif = group && group.notifications && group.notifications[0];
       const custom = notif && notif.__frameRechargeablesUpdate;
-      if (!custom || !origResult || !ReactMod || typeof ReactMod.cloneElement !== "function") {
+      if (!custom) {
         return origResult;
+      }
+      if (!origResult || !ReactMod || typeof ReactMod.cloneElement !== "function") {
+        return null;
       }
       try {
         const p = origResult.props || {};
         const onActivate = function (ev) {
-          openUpdateModal(custom, group, ev);
+          openUpdateModal(custom, ev);
         };
         /* Popup toast (ShortTemplate): direct string title and body props */
         if (typeof p.title === "string" && typeof p.body === "string") {
@@ -892,10 +914,11 @@
             children: nextChildren,
           });
         }
+        console.warn(LOG, "Unexpected SystemUpdate notification element shape; hiding custom toast");
       } catch (err) {
         console.error(LOG, "Failed to customize native update notification:", err);
       }
-      return origResult;
+      return null;
     };
   }
 
@@ -915,17 +938,9 @@
     if (activeUpdateNotifTag === info.latestTag) {
       return;
     }
-    activeUpdateNotifTag = info.latestTag;
 
     try {
-      if (Array.isArray(store.m_rgNotificationTray) && typeof store.RemoveGroupFromTray === "function") {
-        const stale = store.m_rgNotificationTray.filter(function (g) {
-          return g && g.notifications && g.notifications[0] && g.notifications[0].__frameRechargeablesUpdate;
-        });
-        for (const g of stale) {
-          store.RemoveGroupFromTray(g);
-        }
-      }
+      removeOurUpdateFromTray();
 
       const nextId =
         typeof store.m_nNextTestNotificationID === "number"
@@ -956,6 +971,7 @@
         },
       };
       store.ProcessNotification(targetInfo, notif, 0);
+      activeUpdateNotifTag = info.latestTag;
       console.log(LOG, "Dispatched native update notification for", info.latestTag);
     } catch (err) {
       console.error(LOG, "Failed to dispatch update notification:", err);
