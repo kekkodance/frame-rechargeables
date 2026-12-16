@@ -1,10 +1,10 @@
 <div align="center">
-  <img src="assets/icon.svg" width="128" height="128" alt="frame-rechargeables" />
+  <img src="assets/icon.svg" width="128" height="128" alt="frame-rechargeables logo" />
   <h1>
     frame-rechargeables
   </h1>
 </div>
-<img width="1078" height="473" alt="{FAAA5486-D95B-4A9E-A694-871623182A89}" src="https://github.com/user-attachments/assets/e6dc60da-3537-498e-ba51-c6b53085660c" />
+<img width="1078" height="473" alt="UI Demonstration" src="https://github.com/user-attachments/assets/e6dc60da-3537-498e-ba51-c6b53085660c" />
 
 Fixes Steam Frame's controller battery percentage reporting for rechargeable Ni-MH AA batteries and adds a native **Battery Chemistry** (`Alkaline` / `Ni-MH`) dropdown directly inside **Settings → Controller → Steam Frame Controllers**.
 
@@ -14,7 +14,7 @@ Fixes Steam Frame's controller battery percentage reporting for rechargeable Ni-
 - **Native update alerts**: checks for new releases and lets you update straight from a SteamOS notification inside the headset
 
 > [!WARNING]  
-> This tool is ***not*** intended to be used with **Li-Ion 1.5V** rechargeable batteries, as those will report correctly <ins>by themselves.</ins>
+> This tool is ***not*** going to fix reporting for **Li-Ion 1.5V** rechargeable batteries, as they vary too much from brand to brand and are unpredictable.
 
 ## Install
 
@@ -38,6 +38,9 @@ Then in the headset, open **Settings → Controller → Steam Frame Controllers 
    - Zero-dependency static `aarch64` Rust binary
    - Connects to Steam's built-in local CEF debug port (`127.0.0.1:8080`) and injects a native SteamOS `DropdownItem` right below **Battery** on the Steam Frame Controllers page.
    - Checks GitHub Releases daily and dispatches a native SteamOS update notification. Selecting it opens a native confirmation prompt and installs release via `systemd-run`.
+
+<img width="600" height="auto" alt="Update dialog" src="https://github.com/user-attachments/assets/b52ebbe0-038f-425e-b4fe-491be9462fa9" />
+
 
 ## Uninstall (removes all traces)
 
