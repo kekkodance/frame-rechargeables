@@ -1077,7 +1077,20 @@ fn run_session(ws_url: &str) -> io::Result<()> {
                     }
                 }
             }
-        } else if method == "Page.loadEventFired" || method == "Runtime.executionContextCreated" {
+        } else if method == "Page.loadEventFired" {
+            let chem = read_chemistry();
+            last_chem = chem;
+            last_mtime = config_mtime();
+            last_config_poll = Instant::now();
+            let reload_script = json_escape_str(&build_inject_script());
+            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&binding_params))?;
+            cdp_send(
+                &mut ws,
+                &mut next_id,
+                "Runtime.evaluate",
+                Some(&format!("{{\"expression\":{},\"awaitPromise\":false}}", reload_script)),
+            )?;
+        } else if method == "Runtime.executionContextCreated" {
             let chem = read_chemistry();
             last_chem = chem;
             last_mtime = config_mtime();
