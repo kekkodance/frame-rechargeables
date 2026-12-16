@@ -40,8 +40,15 @@ test:
 	sh -n install.sh
 	sh -n uninstall.sh
 	if command -v node >/dev/null 2>&1; then node --check ui/inject.js; fi
-	tmp_so="$$(mktemp)" && $(CC) $(CFLAGS) -o "$$tmp_so" driver/frame_rechargeables.c $(LDFLAGS) && rm -f "$$tmp_so"
-	tmp_test="$$(mktemp)" && $(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_test" driver/test_driver.c -lpthread -ldl -lm && "$$tmp_test" && rm -f "$$tmp_test"
+	tmp_dir="$$(mktemp -d)" && trap 'rm -rf "$$tmp_dir"' EXIT && \
+		$(CC) $(CFLAGS) -o "$$tmp_dir/libframe_rechargeables.so" driver/frame_rechargeables.c $(LDFLAGS) && \
+		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/test_driver" driver/test_driver.c -lpthread -ldl -lm && \
+		"$$tmp_dir/test_driver" && \
+		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nvoid *lookup_malloc(void){return dlsym(RTLD_NEXT,"malloc");}\n' > "$$tmp_dir/plugin.c" && \
+		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libplugin.so" "$$tmp_dir/plugin.c" -ldl && \
+		printf '#include <assert.h>\n#include <dlfcn.h>\n#include <stdlib.h>\nint main(int c,char **v){assert(c==2);void *h=dlopen(v[1],RTLD_LAZY|RTLD_LOCAL);assert(h);void *(*fn)(void)=(void *(*)(void))dlsym(h,"lookup_malloc");assert(fn);void *(*m)(size_t)=(void *(*)(size_t))fn();assert(m);void *p=m(16);assert(p);free(p);dlclose(h);return 0;}\n' > "$$tmp_dir/rtld_test.c" && \
+		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/rtld_test" "$$tmp_dir/rtld_test.c" -ldl && \
+		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/rtld_test" "$$tmp_dir/libplugin.so"
 	cd ui && cargo clippy --all-targets -- -D warnings
 	cd ui && cargo test
 

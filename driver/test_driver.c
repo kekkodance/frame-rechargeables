@@ -9,14 +9,21 @@ static int g_mock_write_count = 0;
 static int g_mock_cleanup_props_calls = 0;
 static IVRPropertiesObj *g_driver_cached_props = NULL;
 
+static const char *g_mock_read_ctrl_type = NULL;
+
 static ETrackedPropertyError mock_ReadPropertyBatch(void *self, PropertyContainerHandle_t ulContainer,
                                                     PropertyRead_t *pBatch, uint32_t unCount) {
     (void)self;
     (void)ulContainer;
     for (uint32_t i = 0; i < unCount; i++) {
-        pBatch[i].eError = 1;
+        if (g_mock_read_ctrl_type && pBatch[i].prop == Prop_ControllerType_String && pBatch[i].pvBuffer) {
+            snprintf((char *)pBatch[i].pvBuffer, pBatch[i].unBufferSize, "%s", g_mock_read_ctrl_type);
+            pBatch[i].eError = 0;
+        } else {
+            pBatch[i].eError = 1;
+        }
     }
-    return 1;
+    return 0;
 }
 
 static ETrackedPropertyError mock_WritePropertyBatch(void *self, PropertyContainerHandle_t ulContainer,
@@ -168,9 +175,15 @@ static void test_read_chemistry(void) {
 
     FILE *f = fopen(tmp_path, "w");
     assert(f != NULL);
-    fputs("  Alkaline \n", f);
+    fputs("  Alkaline \r\n", f);
     fclose(f);
     assert(read_chemistry_file() == CHEM_ALKALINE);
+
+    f = fopen(tmp_path, "w");
+    assert(f != NULL);
+    fputs("alkaline_extra\n", f);
+    fclose(f);
+    assert(read_chemistry_file() == CHEM_NIMH);
 
     f = fopen(tmp_path, "w");
     assert(f != NULL);
@@ -222,6 +235,46 @@ static void test_openvr_lifecycle(void) {
     assert(g_mock_write_count == 2);
     assert(g_mock_last_container == 101);
     assert(fabsf(g_mock_last_written - 0.375f) < 1e-6f);
+
+    /* Query unknown container via ReadPropertyBatch and verify heap batch path (unCount > 16) */
+    g_chemistry = CHEM_NIMH;
+    g_mock_read_ctrl_type = "Steam_Frame_Controller";
+    PropertyWrite_t big_batch[20];
+    float raw_big = 0.625f; /* 1350 mV -> 100% */
+    memset(big_batch, 0, sizeof(big_batch));
+    big_batch[19].prop = Prop_DeviceBatteryPercentage_Float;
+    big_batch[19].writeType = PropertyWrite_Set;
+    big_batch[19].pvBuffer = &raw_big;
+    big_batch[19].unBufferSize = sizeof(float);
+    big_batch[19].unTag = k_unFloatPropertyTag;
+    assert(g_driver_cached_props->vtable->WritePropertyBatch(g_driver_cached_props, 202, big_batch, 20) == 0);
+    assert(fabsf(g_mock_last_written - 1.00f) < 1e-6f);
+    assert(fabsf(raw_big - 0.625f) < 1e-6f);
+
+    /* Non-frame controller must pass through unmodified */
+    g_mock_read_ctrl_type = "knuckles";
+    float raw_other = 0.375f;
+    PropertyWrite_t other_batch;
+    memset(&other_batch, 0, sizeof(other_batch));
+    other_batch.prop = Prop_DeviceBatteryPercentage_Float;
+    other_batch.writeType = PropertyWrite_Set;
+    other_batch.pvBuffer = &raw_other;
+    other_batch.unBufferSize = sizeof(float);
+    other_batch.unTag = k_unFloatPropertyTag;
+    assert(g_driver_cached_props->vtable->WritePropertyBatch(g_driver_cached_props, 303, &other_batch, 1) == 0);
+    assert(fabsf(g_mock_last_written - 0.375f) < 1e-6f);
+    g_mock_read_ctrl_type = NULL;
+
+    /* Fill container table past MAX_CONTAINERS and verify DEV_FRAME_CTRL entries survive */
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < MAX_CONTAINERS + 10; i++) {
+        TrackedContainer *tc = find_or_add_container_locked((PropertyContainerHandle_t)(1000 + i));
+        assert(tc != NULL);
+        tc->kind = DEV_OTHER;
+    }
+    TrackedContainer *kept = find_or_add_container_locked(101);
+    assert(kept != NULL && kept->kind == DEV_FRAME_CTRL);
+    pthread_mutex_unlock(&g_lock);
 
     /* Cleanup must keep IVRProperties_001 alive during driver Cleanup(), then clear safely */
     g_mock_cleanup_props_calls = 0;

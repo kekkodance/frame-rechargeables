@@ -113,19 +113,25 @@ resolve_latest_version() {
     fi
 }
 
-if [ "$VERSION" = "latest" ]; then
-    RESOLVED_VERSION="$(resolve_latest_version)"
-    if [ -n "$RESOLVED_VERSION" ]; then
-        VERSION="$RESOLVED_VERSION"
-        RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
-    else
-        RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+RELEASE_BASE=""
+ensure_release_base() {
+    if [ -n "$RELEASE_BASE" ]; then
+        return
     fi
-else
-    RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
-fi
+    if [ "$VERSION" = "latest" ]; then
+        RESOLVED_VERSION="$(resolve_latest_version)"
+        if [ -n "$RESOLVED_VERSION" ]; then
+            VERSION="$RESOLVED_VERSION"
+            RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+        else
+            RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+        fi
+    else
+        RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+    fi
+}
 
-log "Installing frame-rechargeables ${C_BOLD}${VERSION}${C_RESET} into ${INSTALL_DIR} (no rootfs changes required)"
+log "Installing frame-rechargeables into ${INSTALL_DIR} (no rootfs changes required)"
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$SYSTEMD_USER_DIR" "$STEAMVR_DROPIN_DIR"
 
 atomic_install() {
@@ -158,6 +164,7 @@ elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/driver/frame_rechargeables.c" ]
         "${SCRIPT_DIR}/driver/frame_rechargeables.c" \
         -lpthread -ldl -lm
 else
+    ensure_release_base
     log "Downloading libframe_rechargeables.so (${REPO} @ ${VERSION})..."
     download_file "${RELEASE_BASE}/libframe_rechargeables.so" "${TMP_DIR}/libframe_rechargeables.so"
     DOWNLOADED_SO=1
@@ -176,13 +183,27 @@ elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/ui/Cargo.toml" ] && command -v 
     (cd "${SCRIPT_DIR}/ui" && cargo build --release)
     cp -f "${SCRIPT_DIR}/ui/target/release/frame-rechargeables-ui" "${TMP_DIR}/frame-rechargeables-ui"
 else
+    ensure_release_base
     log "Downloading frame-rechargeables-ui (${REPO} @ ${VERSION})..."
     download_file "${RELEASE_BASE}/frame-rechargeables-ui" "${TMP_DIR}/frame-rechargeables-ui"
     DOWNLOADED_UI=1
 fi
 
-# Verify SHA-256 checksums for downloaded release binaries
-if [ "$DOWNLOADED_SO" = "1" ] || [ "$DOWNLOADED_UI" = "1" ]; then
+# 3. Save a local copy of uninstall.sh for offline removal
+DOWNLOADED_UNINSTALL=0
+if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/uninstall.sh" ]; then
+    cp -f "${SCRIPT_DIR}/uninstall.sh" "${TMP_DIR}/uninstall.sh"
+else
+    ensure_release_base
+    if download_file "${RELEASE_BASE}/uninstall.sh" "${TMP_DIR}/uninstall.sh" 2>/dev/null; then
+        DOWNLOADED_UNINSTALL=1
+    else
+        rm -f "${TMP_DIR}/uninstall.sh"
+    fi
+fi
+
+# Verify SHA-256 checksums for downloaded release artifacts
+if [ "$DOWNLOADED_SO" = "1" ] || [ "$DOWNLOADED_UI" = "1" ] || [ "$DOWNLOADED_UNINSTALL" = "1" ]; then
     if command -v sha256sum >/dev/null 2>&1; then
         log "Verifying SHA-256 checksums..."
         download_file "${RELEASE_BASE}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" \
@@ -196,20 +217,20 @@ if [ "$DOWNLOADED_SO" = "1" ] || [ "$DOWNLOADED_UI" = "1" ]; then
             grep -E '[[:space:]]frame-rechargeables-ui$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
                 || die "Missing frame-rechargeables-ui entry in SHA256SUMS.txt."
         fi
-        (cd "$TMP_DIR" && sha256sum -c verify.sha256 >/dev/null) \
-            || die "SHA-256 checksum verification failed!"
+        if [ "$DOWNLOADED_UNINSTALL" = "1" ] && grep -qE '[[:space:]]uninstall\.sh$' "${TMP_DIR}/SHA256SUMS.txt"; then
+            grep -E '[[:space:]]uninstall\.sh$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256"
+        fi
+        if [ -s "${TMP_DIR}/verify.sha256" ]; then
+            (cd "$TMP_DIR" && sha256sum -c verify.sha256 >/dev/null) \
+                || die "SHA-256 checksum verification failed!"
+        fi
     else
         warn "sha256sum not found; skipping checksum verification."
     fi
 fi
 
-# 3. Save a local copy of uninstall.sh for offline removal
-if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/uninstall.sh" ]; then
-    cp -f "${SCRIPT_DIR}/uninstall.sh" "${TMP_DIR}/uninstall.sh"
-else
-    if ! download_file "${RELEASE_BASE}/uninstall.sh" "${TMP_DIR}/uninstall.sh" 2>/dev/null; then
-        rm -f "${TMP_DIR}/uninstall.sh"
-    fi
+if [ "$DOWNLOADED_SO" = "0" ] && [ "$DOWNLOADED_UI" = "0" ] && [ "$VERSION" = "latest" ]; then
+    VERSION="local"
 fi
 
 # Stop any running UI daemon before replacing binaries (avoids ETXTBSY on upgrades)
@@ -231,21 +252,25 @@ fi
 OUR_SO="${INSTALL_DIR}/libframe_rechargeables.so"
 EXISTING_PRELOAD=""
 RAW_ENV="$(systemctl_user show -p Environment --value steamvr.service 2>/dev/null || true)"
-for token in $RAW_ENV; do
-    case "$token" in
-        LD_PRELOAD=*)
-            val="${token#LD_PRELOAD=}"
-            OLD_IFS="$IFS"
-            IFS=':'
-            for item in $val; do
-                if [ -n "$item" ] && [ "$item" != "$OUR_SO" ]; then
-                    EXISTING_PRELOAD="${EXISTING_PRELOAD:+${EXISTING_PRELOAD}:}${item}"
-                fi
-            done
-            IFS="$OLD_IFS"
-            ;;
-    esac
-done
+if [ -n "$RAW_ENV" ]; then
+    PRELOAD_VAL="$(printf '%s\n' "$RAW_ENV" | sed -n \
+        -e 's/.*"\(LD_PRELOAD=[^"]*\)".*/\1/p' \
+        -e 's/\(.*[[:space:]]\)\{0,1\}\(LD_PRELOAD=[^[:space:]"]*\).*/\2/p' \
+        | head -n 1)"
+    PRELOAD_VAL="${PRELOAD_VAL#LD_PRELOAD=}"
+    if [ -n "$PRELOAD_VAL" ]; then
+        set -f
+        OLD_IFS="$IFS"
+        IFS=': '
+        for item in $PRELOAD_VAL; do
+            if [ -n "$item" ] && [ "$item" != "$OUR_SO" ]; then
+                EXISTING_PRELOAD="${EXISTING_PRELOAD:+${EXISTING_PRELOAD}:}${item}"
+            fi
+        done
+        IFS="$OLD_IFS"
+        set +f
+    fi
+fi
 NEW_LD_PRELOAD="${EXISTING_PRELOAD:+${EXISTING_PRELOAD}:}${OUR_SO}"
 
 cat > "${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf" <<EOF
@@ -288,7 +313,7 @@ if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
     printf 'this Desktop/Konsole session (similar to a quick reboot). This is normal.\n\n'
     if [ "${FRAME_RECHARGEABLES_NO_RESTART:-0}" = "1" ]; then
         log "Skipping SteamVR restart (FRAME_RECHARGEABLES_NO_RESTART=1)."
-    elif [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" = "1" ] || [ ! -r /dev/tty ]; then
+    elif [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" = "1" ] || ! ( : </dev/tty ) 2>/dev/null; then
         log "Restarting steamvr.service..."
         systemctl_user restart steamvr.service || true
     else

@@ -974,6 +974,7 @@ fn run_session(ws_url: &str) -> io::Result<()> {
 
     let mut last_chem = read_chemistry();
     let mut last_mtime = config_mtime();
+    let mut last_config_poll = Instant::now();
     let script = build_inject_script();
     let script_escaped = json_escape_str(&script);
     let binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_NAME));
@@ -996,7 +997,9 @@ fn run_session(ws_url: &str) -> io::Result<()> {
     log("Sent Battery Chemistry UI injection commands to SharedJSContext");
 
     loop {
-        let Some(raw) = ws.recv_text_or_tick()? else {
+        let maybe_raw = ws.recv_text_or_tick()?;
+        if last_config_poll.elapsed() >= WS_POLL_INTERVAL {
+            last_config_poll = Instant::now();
             let mtime = config_mtime();
             if mtime != last_mtime {
                 last_mtime = mtime;
@@ -1007,6 +1010,8 @@ fn run_session(ws_url: &str) -> io::Result<()> {
                     push_chemistry_to_host(&mut ws, &mut next_id, chem)?;
                 }
             }
+        }
+        let Some(raw) = maybe_raw else {
             continue;
         };
         let Some(msg) = JsonParser::parse(&raw) else {
@@ -1076,8 +1081,9 @@ fn run_session(ws_url: &str) -> io::Result<()> {
             let chem = read_chemistry();
             last_chem = chem;
             last_mtime = config_mtime();
-            let _ = cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&binding_params));
-            let _ = push_chemistry_to_host(&mut ws, &mut next_id, chem);
+            last_config_poll = Instant::now();
+            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&binding_params))?;
+            push_chemistry_to_host(&mut ws, &mut next_id, chem)?;
         }
     }
 }

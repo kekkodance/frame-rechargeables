@@ -40,6 +40,8 @@
   let DropdownItemComp = null;
   let SafeBoundaryComp = null;
   let esmScanPromise = null;
+  let esmScanPending = false;
+  let esmScanPendingDropdownOnly = true;
   let jsxHooked = false;
   let installed = false;
   let perfObs = null;
@@ -49,10 +51,11 @@
   const wrappedMap = new WeakMap();
   const knownEsmUrls = new Set();
   const scannedEsmUrls = new Set();
+  const failedEsmCounts = new Map();
   const dropdownWaiters = new Set();
 
-  function maybeDisconnectPerfObserver() {
-    if (installed && DropdownItemComp && perfObs) {
+  function disconnectPerfObserver() {
+    if (perfObs) {
       try {
         perfObs.disconnect();
       } catch (_) {}
@@ -60,9 +63,27 @@
     }
   }
 
-  function recordEsmUrl(u) {
+  function maybeDisconnectPerfObserver() {
+    if (installed && DropdownItemComp) {
+      disconnectPerfObserver();
+    }
+  }
+
+  function isJsModuleUrl(u) {
     const origin = window.location.origin;
-    if (u && u.startsWith(origin + "/") && u.includes(".js") && !u.includes("/localization/")) {
+    if (!u || !u.startsWith(origin + "/") || u.includes("/localization/")) {
+      return false;
+    }
+    let path = u.slice(origin.length);
+    const q = path.indexOf("?");
+    if (q !== -1) path = path.slice(0, q);
+    const h = path.indexOf("#");
+    if (h !== -1) path = path.slice(0, h);
+    return path.endsWith(".js") || path.endsWith(".mjs");
+  }
+
+  function recordEsmUrl(u) {
+    if (isJsModuleUrl(u)) {
       if (!knownEsmUrls.has(u)) {
         knownEsmUrls.add(u);
         return true;
@@ -171,19 +192,23 @@
     return false;
   }
 
-  function iterWebpackCandidateExports(req, factoryMatcher) {
+  function iterWebpackCachedExports(req) {
     const out = [];
-    if (req.c) {
-      for (const mod of Object.values(req.c)) {
-        const exp = mod && mod.exports;
-        if (exp && (typeof exp === "object" || typeof exp === "function")) {
-          out.push(exp);
-        }
+    if (!req.c) return out;
+    for (const mod of Object.values(req.c)) {
+      const exp = mod && mod.exports;
+      if (exp && (typeof exp === "object" || typeof exp === "function")) {
+        out.push(exp);
       }
-      return out;
     }
+    return out;
+  }
+
+  function iterWebpackFactoryExports(req, factoryMatcher) {
+    const out = [];
     if (!req.m) return out;
     for (const [id, factory] of Object.entries(req.m)) {
+      if (req.c && Object.prototype.hasOwnProperty.call(req.c, id)) continue;
       if (typeof factory !== "function") continue;
       let src = "";
       try {
@@ -264,24 +289,31 @@
     const req = captureWebpackRequire();
     if (!req || (!req.c && !req.m)) return false;
 
-    const candidates = iterWebpackCandidateExports(req, function (src) {
-      const isReact =
-        src.includes(".createElement=") &&
-        src.includes(".useState=") &&
-        src.includes(".useEffect=");
-      const isJsx =
-        (src.includes(".jsx=") && src.includes(".jsxs=")) ||
-        (src.includes("jsx:") && src.includes("jsxs:"));
-      return isReact || isJsx;
-    });
+    const inspectList = function (list) {
+      for (const exp of list) {
+        if (!ReactMod && isReactObject(exp)) {
+          ReactMod = exp;
+        }
+        if (isJsxRuntimeObject(exp)) {
+          patchJsxRuntime(exp);
+        }
+      }
+    };
 
-    for (const exp of candidates) {
-      if (!ReactMod && isReactObject(exp)) {
-        ReactMod = exp;
-      }
-      if (isJsxRuntimeObject(exp)) {
-        patchJsxRuntime(exp);
-      }
+    inspectList(iterWebpackCachedExports(req));
+    if (!(ReactMod && jsxHooked) && req.m) {
+      inspectList(
+        iterWebpackFactoryExports(req, function (src) {
+          const isReact =
+            src.includes(".createElement=") &&
+            src.includes(".useState=") &&
+            src.includes(".useEffect=");
+          const isJsx =
+            (src.includes(".jsx=") && src.includes(".jsxs=")) ||
+            (src.includes("jsx:") && src.includes("jsxs:"));
+          return isReact || isJsx;
+        })
+      );
     }
     return !!(ReactMod && jsxHooked);
   }
@@ -290,15 +322,20 @@
     if (DropdownItemComp) return DropdownItemComp;
     const req = captureWebpackRequire();
     if (req && (req.c || req.m)) {
-      const candidates = iterWebpackCandidateExports(req, function (src) {
-        return (
-          src.includes("dropDownControlRef") &&
-          src.includes("childrenContainerWidth") &&
-          src.includes("bottomSeparator")
-        );
-      });
-      for (const exp of candidates) {
+      for (const exp of iterWebpackCachedExports(req)) {
         if (inspectExportsForDropdown(exp)) return DropdownItemComp;
+      }
+      if (req.m) {
+        const candidates = iterWebpackFactoryExports(req, function (src) {
+          return (
+            src.includes("dropDownControlRef") &&
+            src.includes("childrenContainerWidth") &&
+            src.includes("bottomSeparator")
+          );
+        });
+        for (const exp of candidates) {
+          if (inspectExportsForDropdown(exp)) return DropdownItemComp;
+        }
       }
     }
     return DropdownItemComp;
@@ -341,6 +378,11 @@
       try {
         mod = await import(url);
       } catch (_) {
+        const fails = (failedEsmCounts.get(url) || 0) + 1;
+        failedEsmCounts.set(url, fails);
+        if (fails >= 2) {
+          scannedEsmUrls.add(url);
+        }
         continue;
       }
       if (!mod || typeof mod !== "object") {
@@ -403,6 +445,9 @@
           if (isJsxRuntimeObject(exp)) {
             patchJsxRuntime(exp);
           }
+          if (!DropdownItemComp) {
+            inspectExportsForDropdown(exp);
+          }
         }
       }
       if (finishedKeys || DropdownItemComp) {
@@ -414,9 +459,23 @@
   }
 
   function triggerEsmScan(wantDropdownOnly) {
-    if (esmScanPromise) return esmScanPromise;
+    if (esmScanPromise) {
+      esmScanPending = true;
+      if (!wantDropdownOnly) {
+        esmScanPendingDropdownOnly = false;
+      }
+      return esmScanPromise;
+    }
     esmScanPromise = scanEsmModules(wantDropdownOnly).finally(function () {
       esmScanPromise = null;
+      if (esmScanPending) {
+        const nextDropdownOnly = esmScanPendingDropdownOnly;
+        esmScanPending = false;
+        esmScanPendingDropdownOnly = true;
+        if (nextDropdownOnly ? !DropdownItemComp : !(ReactMod && jsxHooked)) {
+          triggerEsmScan(nextDropdownOnly);
+        }
+      }
     });
     return esmScanPromise;
   }
@@ -584,19 +643,19 @@
     return false;
   }
 
-  attemptInstall().then(function (ok) {
-    if (ok) return;
-    let attempts = 0;
-    const timer = setInterval(function () {
+  let attempts = 0;
+  function scheduleInstallAttempt() {
+    attemptInstall().then(function (ok) {
+      if (ok) return;
       attempts++;
-      attemptInstall().then(function (done) {
-        if (done || attempts > 120) {
-          clearInterval(timer);
-          if (!done) {
-            console.warn(LOG, "Timed out waiting for SteamUI React/jsx-runtime");
-          }
-        }
-      });
-    }, 500);
-  });
+      if (attempts > 120) {
+        disconnectPerfObserver();
+        window.__frameRechargeablesInstalled = false;
+        console.warn(LOG, "Timed out waiting for SteamUI React/jsx-runtime");
+        return;
+      }
+      setTimeout(scheduleInstallAttempt, 500);
+    });
+  }
+  scheduleInstallAttempt();
 })();

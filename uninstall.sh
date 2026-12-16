@@ -71,7 +71,7 @@ if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
     printf 'this Desktop/Konsole session (similar to a quick reboot). This is normal.\n\n'
     if [ "${FRAME_RECHARGEABLES_NO_RESTART:-0}" = "1" ]; then
         log "Skipping SteamVR restart (FRAME_RECHARGEABLES_NO_RESTART=1)."
-    elif [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" = "1" ] || [ ! -r /dev/tty ]; then
+    elif [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" = "1" ] || ! ( : </dev/tty ) 2>/dev/null; then
         log "Restarting steamvr.service..."
         systemctl_user restart steamvr.service || true
     else

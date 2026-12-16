@@ -38,12 +38,10 @@ typedef uint32_t EVRInitError;
 typedef uint64_t DriverHandle_t;
 
 enum {
-    Prop_ModelNumber_String             = 1001,
-    Prop_RenderModelName_String         = 1003,
-    Prop_DeviceIsCharging_Bool          = 1011,
-    Prop_DeviceBatteryPercentage_Float  = 1012,
-    Prop_DeviceProvidesBatteryStatus_Bool = 1026,
-    Prop_ControllerType_String          = 1054,
+    Prop_ModelNumber_String            = 1001,
+    Prop_RenderModelName_String        = 1003,
+    Prop_DeviceBatteryPercentage_Float = 1012,
+    Prop_ControllerType_String         = 1054,
 };
 
 enum {
@@ -215,14 +213,18 @@ static BatteryChemistry read_chemistry_file(void) {
 
     char *p = buf;
     while (*p && isspace((unsigned char)*p)) p++;
+    char *end = p + strlen(p);
+    while (end > p && isspace((unsigned char)end[-1])) {
+        *--end = '\0';
+    }
     for (char *q = p; *q; q++) {
         *q = (char)tolower((unsigned char)*q);
     }
 
-    if (strncmp(p, "alkaline", 8) == 0) {
+    if (strcmp(p, "alkaline") == 0) {
         return CHEM_ALKALINE;
     }
-    if (strncmp(p, "nimh", 4) == 0 || strncmp(p, "ni-mh", 5) == 0) {
+    if (strcmp(p, "nimh") == 0 || strcmp(p, "ni-mh") == 0) {
         return CHEM_NIMH;
     }
     return CHEM_NIMH;
@@ -412,6 +414,23 @@ static void replay_all_frame_controllers(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
+static void sync_chemistry_from_disk(void) {
+    BatteryChemistry next = read_chemistry_file();
+    bool changed = false;
+    pthread_mutex_lock(&g_lock);
+    if (next != g_chemistry) {
+        g_chemistry = next;
+        changed = true;
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (changed) {
+        fprintf(stderr, "[frame-rechargeables] Battery chemistry switched to: %s\n",
+                next == CHEM_NIMH ? "nimh" : "alkaline");
+        replay_all_frame_controllers();
+    }
+}
+
 static void *config_watcher_thread(void *arg) {
     (void)arg;
 
@@ -421,6 +440,9 @@ static void *config_watcher_thread(void *arg) {
         IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF;
     if (fd >= 0) {
         wd = inotify_add_watch(fd, g_config_dir, watch_mask);
+        if (wd >= 0) {
+            sync_chemistry_from_disk();
+        }
     }
 
     char evbuf[1024] __attribute__((aligned(__alignof__(struct inotify_event))));
@@ -428,6 +450,9 @@ static void *config_watcher_thread(void *arg) {
         if (fd >= 0 && wd < 0) {
             /* Do not recreate g_config_dir if it was removed (e.g. during uninstall). */
             wd = inotify_add_watch(fd, g_config_dir, watch_mask);
+            if (wd >= 0) {
+                sync_chemistry_from_disk();
+            }
         }
         if (fd >= 0 && wd >= 0) {
             ssize_t len = read(fd, evbuf, sizeof(evbuf));
@@ -447,20 +472,7 @@ static void *config_watcher_thread(void *arg) {
             sleep(2);
         }
 
-        BatteryChemistry next = read_chemistry_file();
-        bool changed = false;
-        pthread_mutex_lock(&g_lock);
-        if (next != g_chemistry) {
-            g_chemistry = next;
-            changed = true;
-        }
-        pthread_mutex_unlock(&g_lock);
-
-        if (changed) {
-            fprintf(stderr, "[frame-rechargeables] Battery chemistry switched to: %s\n",
-                    next == CHEM_NIMH ? "nimh" : "alkaline");
-            replay_all_frame_controllers();
-        }
+        sync_chemistry_from_disk();
     }
     return NULL;
 }
@@ -679,6 +691,7 @@ static void provider_Cleanup(void *self) {
 
     pthread_mutex_lock(&g_lock);
     __atomic_store_n(&g_wrapped_props.real, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_wrapped_context.real, NULL, __ATOMIC_RELEASE);
     g_container_count = 0;
     pthread_mutex_unlock(&g_lock);
 }
@@ -760,16 +773,17 @@ static void frame_rechargeables_init(void) {
     }
 }
 
+#define MAX_RTLD_NEXT_CANDIDATES 64
+
 typedef struct {
     uintptr_t base;
-    char      name[512];
+    char      name[256];
 } PhdrCandidate;
 
 typedef struct {
     uintptr_t      caller_addr;
     uintptr_t      self_addr;
     bool           found_caller;
-    bool           caller_is_self;
     bool           skip_self;
     PhdrCandidate *items;
     size_t         count;
@@ -796,10 +810,6 @@ static int collect_after_caller_cb(struct dl_phdr_info *info, size_t size, void 
     if (!w->found_caller) {
         if (addr_in_phdr(info, w->caller_addr)) {
             w->found_caller = true;
-            if (addr_in_phdr(info, w->self_addr)) {
-                w->caller_is_self = true;
-                return 1;
-            }
         }
         return 0;
     }
@@ -810,13 +820,8 @@ static int collect_after_caller_cb(struct dl_phdr_info *info, size_t size, void 
     if (w->skip_self && addr_in_phdr(info, w->self_addr)) {
         return 0;
     }
-
-    if (w->count == w->cap) {
-        size_t next_cap = w->cap ? w->cap * 2 : 64;
-        PhdrCandidate *grown = (PhdrCandidate *)realloc(w->items, next_cap * sizeof(PhdrCandidate));
-        if (!grown) return 1;
-        w->items = grown;
-        w->cap = next_cap;
+    if (w->count >= w->cap) {
+        return 1;
     }
 
     w->items[w->count].base = (uintptr_t)info->dlpi_addr;
@@ -825,46 +830,60 @@ static int collect_after_caller_cb(struct dl_phdr_info *info, size_t size, void 
     return 0;
 }
 
-static void *resolve_rtld_next_from_caller(void *caller, const char *symbol,
-                                           void *(*real_dlsym)(void *, const char *)) {
-    /* Snapshot loaded objects after caller under glibc's internal loader lock
-     * via dl_iterate_phdr, then probe outside the lock and verify dli_fbase so
-     * DT_NEEDED lookup cannot return an earlier library or the caller itself. */
+__attribute__((noinline))
+static void *resolve_after_caller_slow(void *caller, const char *symbol,
+                                       void *(*real_dlsym)(void *, const char *)) {
+    /* Stack-allocated snapshot (no malloc/realloc while dl_iterate_phdr holds
+     * glibc's loader lock). Only used when real_dlsym(RTLD_NEXT, symbol)
+     * resolved back into the caller itself (another preload hook chaining). */
+    PhdrCandidate items[MAX_RTLD_NEXT_CANDIDATES];
     RtldNextWalk walk;
     memset(&walk, 0, sizeof(walk));
     walk.caller_addr = (uintptr_t)caller;
-    walk.self_addr = (uintptr_t)&resolve_rtld_next_from_caller;
+    walk.self_addr = (uintptr_t)&resolve_after_caller_slow;
     walk.skip_self = (strcmp(symbol, "dlsym") == 0);
+    walk.items = items;
+    walk.cap = MAX_RTLD_NEXT_CANDIDATES;
 
     dl_iterate_phdr(collect_after_caller_cb, &walk);
 
-    if (!walk.found_caller || walk.caller_is_self) {
-        free(walk.items);
-        return real_dlsym(RTLD_NEXT, symbol);
-    }
-
-    void *found = NULL;
     for (size_t i = 0; i < walk.count; i++) {
-        void *h = dlopen(walk.items[i].name, RTLD_LAZY | RTLD_NOLOAD);
+        void *h = dlopen(items[i].name, RTLD_LAZY | RTLD_NOLOAD);
         if (!h) continue;
         void *sym = real_dlsym(h, symbol);
         if (sym) {
             Dl_info sym_info;
-            if (dladdr(sym, &sym_info) && (uintptr_t)sym_info.dli_fbase == walk.items[i].base) {
-                found = sym;
+            if (dladdr(sym, &sym_info) && (uintptr_t)sym_info.dli_fbase == items[i].base) {
                 dlclose(h);
-                break;
+                (void)dlerror();
+                return sym;
             }
         }
         dlclose(h);
     }
-    free(walk.items);
-
-    if (found) {
-        (void)dlerror();
-        return found;
-    }
     return NULL;
+}
+
+static void *resolve_rtld_next_from_caller(void *caller, const char *symbol,
+                                           void *(*real_dlsym)(void *, const char *)) {
+    /* Fast path: libframe_rechargeables.so sits in LD_PRELOAD ahead of libc and
+     * all dlopen()'d modules, so real_dlsym(RTLD_NEXT, symbol) searches glibc's
+     * genuine global scope (skipping RTLD_LOCAL plugins and finding libc for
+     * dlopen()'d callers) with zero allocations. Only fall back if the result
+     * lands back inside the caller itself (another preload hook chaining). */
+    void *sym = real_dlsym(RTLD_NEXT, symbol);
+    if (!sym) {
+        return NULL;
+    }
+
+    Dl_info caller_info;
+    Dl_info sym_info;
+    if (dladdr(caller, &caller_info) &&
+        dladdr(sym, &sym_info) &&
+        caller_info.dli_fbase == sym_info.dli_fbase) {
+        return resolve_after_caller_slow(caller, symbol, real_dlsym);
+    }
+    return sym;
 }
 
 __attribute__((visibility("default")))

@@ -59,6 +59,7 @@ jobs:
           readelf -Ws dist/libframe_rechargeables.so || true
           readelf -d dist/libframe_rechargeables.so | grep NEEDED
           (cd dist && sha256sum libframe_rechargeables.so frame-rechargeables-ui > SHA256SUMS.txt)
+          sha256sum uninstall.sh >> dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
           ls -lh dist/
 
