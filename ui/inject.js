@@ -812,14 +812,14 @@
     return ReactMod.createElement(ConfirmModalComp, {
       closeModal: closeModal,
       bCloseAfterOK: false,
-      strTitle: "Update frame-rechargeables",
-      strDescription:
-        "Update from v" +
-        info.currentVersion +
-        " to " +
-        label +
-        "? SteamVR will briefly restart to apply the update.",
-      strOKButtonText: "Update Now",
+      strTitle: "Update frame-rechargeables?",
+      strDescription: ReactMod.createElement(
+        ReactMod.Fragment,
+        null,
+        ReactMod.createElement("div", null, "Update from v" + info.currentVersion + " to " + label + "?"),
+        ReactMod.createElement("div", { style: { marginTop: "6px" } }, "SteamVR will briefly restart to apply the update.")
+      ),
+      strOKButtonText: "Update & Restart",
       strCancelButtonText: "Later",
       onOK: function () {
         updatingRef.current = true;
@@ -857,7 +857,7 @@
         });
         return Promise.resolve(
           ShowModalFn(modalEl, ownerWindow, {
-            strTitle: "Update frame-rechargeables",
+            strTitle: "Update frame-rechargeables?",
             bNeverPopOut: true,
             fnOnClose: function () {
               modalOpen = false;
