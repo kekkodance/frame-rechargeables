@@ -7,19 +7,27 @@
 //! Controller -> Steam Frame Controllers, and persists changes atomically to
 //! `~/.config/frame-rechargeables/chemistry`.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const INJECT_JS_TEMPLATE: &str = include_str!("../inject.js");
 const BINDING_NAME: &str = "__frameRechargeablesSetChemistry";
+const BINDING_APPLY_UPDATE: &str = "__frameRechargeablesApplyUpdate";
+const DEFAULT_REPO: &str = "kekkodance/frame-rechargeables";
 const CDP_HOST: &str = "127.0.0.1";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(15);
+const UPDATE_RETRY_DELAY: Duration = Duration::from_secs(60);
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 fn log(msg: &str) {
     println!("[frame-rechargeables-ui] {}", msg);
@@ -51,6 +59,51 @@ fn config_file() -> PathBuf {
     config_dir().join("chemistry")
 }
 
+fn notified_version_file() -> PathBuf {
+    config_dir().join("notified_version")
+}
+
+fn update_repo() -> String {
+    env::var("FRAME_RECHARGEABLES_REPO")
+        .ok()
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+                && !s.contains("..")
+        })
+        .unwrap_or_else(|| DEFAULT_REPO.to_string())
+}
+
+fn write_atomic_file(dst: &Path, tmp_name: &str, contents: &str) -> io::Result<()> {
+    let dir = dst
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent dir"))?;
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(tmp_name);
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, dst)
+}
+
+fn read_notified_version() -> Option<String> {
+    fs::read_to_string(notified_version_file())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_notified_version(tag: &str) -> io::Result<()> {
+    write_atomic_file(
+        &notified_version_file(),
+        ".notified_version.tmp",
+        &format!("{}\n", tag),
+    )
+}
+
 fn read_chemistry() -> &'static str {
     match fs::read_to_string(config_file()) {
         Ok(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -68,17 +121,8 @@ fn write_chemistry(val: &str) -> io::Result<Option<&'static str>> {
         "nimh" | "ni-mh" => "nimh",
         _ => return Ok(None),
     };
-    let dir = config_dir();
-    fs::create_dir_all(&dir)?;
-    let tmp = dir.join(".chemistry.tmp");
-    let dst = dir.join("chemistry");
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(clean.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, &dst)?;
+    let dst = config_file();
+    write_atomic_file(&dst, ".chemistry.tmp", &format!("{}\n", clean))?;
     log(&format!("Saved chemistry={} to {}", clean, dst.display()));
     Ok(Some(clean))
 }
@@ -204,12 +248,20 @@ const WS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Debug, PartialEq)]
 enum Json {
     Other,
+    Bool(bool),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
 }
 
 impl Json {
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
     fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s.as_str()),
@@ -273,8 +325,8 @@ impl<'a> JsonParser<'a> {
             b'"' => self.parse_string().map(Json::Str),
             b'{' => self.parse_object(),
             b'[' => self.parse_array(),
-            b't' => self.consume_literal(b"true").map(|_| Json::Other),
-            b'f' => self.consume_literal(b"false").map(|_| Json::Other),
+            b't' => self.consume_literal(b"true").map(|_| Json::Bool(true)),
+            b'f' => self.consume_literal(b"false").map(|_| Json::Bool(false)),
             b'n' => self.consume_literal(b"null").map(|_| Json::Other),
             b'-' | b'0'..=b'9' => self.parse_number(),
             _ => None,
@@ -967,7 +1019,480 @@ fn push_chemistry_to_host(ws: &mut WebSocket, next_id: &mut u64, chem: &str) -> 
     )
 }
 
-fn run_session(ws_url: &str) -> io::Result<()> {
+/* ---- SemVer & background update checker / verified updater ---- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Str(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        match (self, other) {
+            (PreIdent::Num(a), PreIdent::Num(b)) => a.cmp(b),
+            (PreIdent::Num(_), PreIdent::Str(_)) => CmpOrdering::Less,
+            (PreIdent::Str(_), PreIdent::Num(_)) => CmpOrdering::Greater,
+            (PreIdent::Str(a), PreIdent::Str(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreIdent>,
+}
+
+impl SemVer {
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        let s = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+        let no_build = s.split_once('+').map(|(a, _)| a).unwrap_or(s);
+        let (core, pre_opt) = match no_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (no_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let mut pre = Vec::new();
+        if let Some(pre_str) = pre_opt {
+            if pre_str.is_empty() {
+                return None;
+            }
+            for id in pre_str.split('.') {
+                if id.is_empty() {
+                    return None;
+                }
+                if id.bytes().all(|b| b.is_ascii_digit()) {
+                    pre.push(PreIdent::Num(id.parse::<u64>().ok()?));
+                } else {
+                    pre.push(PreIdent::Str(id.to_string()));
+                }
+            }
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+
+    fn is_prerelease(&self) -> bool {
+        !self.pre.is_empty()
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => CmpOrdering::Equal,
+                (true, false) => CmpOrdering::Greater,
+                (false, true) => CmpOrdering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_valid_release_tag(tag: &str) -> bool {
+    tag.starts_with('v')
+        && tag.len() >= 2
+        && tag.len() <= 64
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && SemVer::parse(tag).is_some()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AvailableUpdate {
+    tag: String,
+    is_prerelease: bool,
+    force_notify: bool,
+}
+
+struct SharedUpdateState {
+    available: Mutex<Option<AvailableUpdate>>,
+    updating: AtomicBool,
+}
+
+impl SharedUpdateState {
+    fn new() -> Self {
+        Self {
+            available: Mutex::new(None),
+            updating: AtomicBool::new(false),
+        }
+    }
+}
+
+fn select_best_release_from_json(
+    json_body: &str,
+    current: &SemVer,
+    include_prereleases: bool,
+) -> Option<AvailableUpdate> {
+    let parsed = JsonParser::parse(json_body)?;
+    let items = parsed.as_arr()?;
+    let mut best: Option<(SemVer, AvailableUpdate)> = None;
+    for item in items {
+        if item.get("draft").and_then(Json::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(Json::as_str) else {
+            continue;
+        };
+        if !is_valid_release_tag(tag) {
+            continue;
+        }
+        let Some(ver) = SemVer::parse(tag) else {
+            continue;
+        };
+        let is_pre = item
+            .get("prerelease")
+            .and_then(Json::as_bool)
+            .unwrap_or_else(|| ver.is_prerelease())
+            || ver.is_prerelease();
+        if is_pre && !include_prereleases {
+            continue;
+        }
+        if ver <= *current {
+            continue;
+        }
+        let is_better = match &best {
+            Some((best_ver, _)) => ver > *best_ver,
+            None => true,
+        };
+        if is_better {
+            best = Some((
+                ver,
+                AvailableUpdate {
+                    tag: tag.to_string(),
+                    is_prerelease: is_pre,
+                    force_notify: false,
+                },
+            ));
+        }
+    }
+    best.map(|(_, upd)| upd)
+}
+
+fn check_for_update() -> Result<Option<AvailableUpdate>, String> {
+    if env::var("FRAME_RECHARGEABLES_NO_UPDATE_CHECK").as_deref() == Ok("1") {
+        return Ok(None);
+    }
+    if let Ok(test_tag) = env::var("FRAME_RECHARGEABLES_TEST_UPDATE") {
+        let trimmed = test_tag.trim();
+        if is_valid_release_tag(trimmed) {
+            let is_pre = SemVer::parse(trimmed)
+                .map(|v| v.is_prerelease())
+                .unwrap_or(false);
+            return Ok(Some(AvailableUpdate {
+                tag: trimmed.to_string(),
+                is_prerelease: is_pre,
+                force_notify: true,
+            }));
+        }
+    }
+
+    let current = SemVer::parse(env!("CARGO_PKG_VERSION"))
+        .ok_or_else(|| "invalid package version".to_string())?;
+    let include_prereleases = current.is_prerelease();
+    let repo = update_repo();
+
+    if include_prereleases {
+        let url = format!("https://api.github.com/repos/{}/releases?per_page=15", repo);
+        let out = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "20",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "User-Agent: frame-rechargeables-ui",
+                &url,
+            ])
+            .output()
+            .map_err(|e| format!("failed to run curl: {}", e))?;
+        if !out.status.success() {
+            return Err(format!("GitHub releases API query failed ({})", out.status));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        Ok(select_best_release_from_json(&body, &current, true))
+    } else {
+        let url = format!("https://github.com/{}/releases/latest", repo);
+        let out = Command::new("curl")
+            .args([
+                "-fsSLI",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "20",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{url_effective}",
+                &url,
+            ])
+            .output()
+            .map_err(|e| format!("failed to run curl: {}", e))?;
+        if !out.status.success() {
+            return Err(format!("GitHub latest release check failed ({})", out.status));
+        }
+        let eff = String::from_utf8_lossy(&out.stdout);
+        let Some((_, tag)) = eff.trim().rsplit_once("/releases/tag/") else {
+            return Ok(None);
+        };
+        if !is_valid_release_tag(tag) {
+            return Ok(None);
+        }
+        let Some(ver) = SemVer::parse(tag) else {
+            return Ok(None);
+        };
+        if !ver.is_prerelease() && ver > current {
+            Ok(Some(AvailableUpdate {
+                tag: tag.to_string(),
+                is_prerelease: false,
+                force_notify: false,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn spawn_update_checker(state: Arc<SharedUpdateState>) {
+    if env::var("FRAME_RECHARGEABLES_NO_UPDATE_CHECK").as_deref() == Ok("1") {
+        return;
+    }
+    thread::spawn(move || {
+        let is_test = env::var("FRAME_RECHARGEABLES_TEST_UPDATE")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !is_test {
+            thread::sleep(UPDATE_INITIAL_DELAY);
+        }
+        let mut retried_boot = false;
+        loop {
+            match check_for_update() {
+                Ok(Some(upd)) => {
+                    log(&format!(
+                        "Update available: {} (current v{}, prerelease={})",
+                        upd.tag,
+                        env!("CARGO_PKG_VERSION"),
+                        upd.is_prerelease
+                    ));
+                    if let Ok(mut guard) = state.available.lock() {
+                        *guard = Some(upd);
+                    }
+                    retried_boot = true;
+                    thread::sleep(UPDATE_CHECK_INTERVAL);
+                }
+                Ok(None) => {
+                    retried_boot = true;
+                    thread::sleep(UPDATE_CHECK_INTERVAL);
+                }
+                Err(e) => {
+                    log(&format!("Update check failed: {}", e));
+                    if !retried_boot {
+                        retried_boot = true;
+                        thread::sleep(UPDATE_RETRY_DELAY);
+                    } else {
+                        thread::sleep(UPDATE_CHECK_INTERVAL);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn run_verified_update(tag: &str) -> Result<(), String> {
+    static UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let repo = update_repo();
+    let base = format!("https://github.com/{}/releases/download/{}", repo, tag);
+
+    let tmp_dir = env::temp_dir().join(format!(
+        "frame-rechargeables-update-{}-{}",
+        std::process::id(),
+        seq
+    ));
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {}", e))?;
+
+    let cleanup_tmp = |dir: &Path| {
+        let _ = fs::remove_dir_all(dir);
+    };
+
+    let sums_path = tmp_dir.join("SHA256SUMS.txt");
+    let install_path = tmp_dir.join("install.sh");
+
+    for (name, dst) in [("SHA256SUMS.txt", &sums_path), ("install.sh", &install_path)] {
+        let url = format!("{}/{}", base, name);
+        let status = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "60",
+                &url,
+                "-o",
+            ])
+            .arg(dst)
+            .status()
+            .map_err(|e| {
+                cleanup_tmp(&tmp_dir);
+                format!("failed to run curl for {}: {}", name, e)
+            })?;
+        if !status.success() {
+            cleanup_tmp(&tmp_dir);
+            return Err(format!("failed to download {} for {}", name, tag));
+        }
+    }
+
+    let sums_text = fs::read_to_string(&sums_path).map_err(|e| {
+        cleanup_tmp(&tmp_dir);
+        format!("failed to read SHA256SUMS.txt: {}", e)
+    })?;
+    let install_sum_line = sums_text.lines().find(|line| {
+        let trimmed = line.trim();
+        trimmed.ends_with(" install.sh")
+            || trimmed.ends_with("\tinstall.sh")
+            || trimmed.ends_with(" *install.sh")
+    });
+    let Some(sum_line) = install_sum_line else {
+        cleanup_tmp(&tmp_dir);
+        return Err(format!("SHA256SUMS.txt for {} is missing install.sh entry", tag));
+    };
+    let verify_path = tmp_dir.join("verify.sha256");
+    fs::write(&verify_path, format!("{}\n", sum_line)).map_err(|e| {
+        cleanup_tmp(&tmp_dir);
+        format!("failed to write verify.sha256: {}", e)
+    })?;
+
+    let verify_status = Command::new("sha256sum")
+        .args(["-c", "verify.sha256"])
+        .current_dir(&tmp_dir)
+        .status()
+        .map_err(|e| {
+            cleanup_tmp(&tmp_dir);
+            format!("failed to run sha256sum: {}", e)
+        })?;
+    if !verify_status.success() {
+        cleanup_tmp(&tmp_dir);
+        return Err("SHA-256 verification failed for install.sh".to_string());
+    }
+
+    // Launch install.sh in a transient systemd user unit outside frame-rechargeables-ui.service's
+    // cgroup so stopping this service during upgrade does not kill the installer mid-flight.
+    let unit_name = format!("frame-rechargeables-updater-{}-{}", std::process::id(), seq);
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--user",
+        &format!("--unit={}", unit_name),
+        "--collect",
+        &format!("--setenv=FRAME_RECHARGEABLES_REPO={}", repo),
+        &format!("--setenv=FRAME_RECHARGEABLES_VERSION={}", tag),
+        "--setenv=FRAME_RECHARGEABLES_AUTO_RESTART=1",
+        "--setenv=NO_COLOR=1",
+        "/bin/sh",
+        "-c",
+        "trap 'rm -rf \"$1\"' EXIT; exec /bin/sh \"$2\"",
+        "_",
+    ])
+    .arg(&tmp_dir)
+    .arg(&install_path);
+
+    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
+        if !xdg.is_empty() && env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default().is_empty() {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", xdg));
+        }
+    }
+
+    let out = cmd.output().map_err(|e| {
+        cleanup_tmp(&tmp_dir);
+        format!("failed to start systemd-run updater: {}", e)
+    })?;
+    if !out.status.success() {
+        cleanup_tmp(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("systemd-run exited with {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
+fn push_update_notification(
+    ws: &mut WebSocket,
+    next_id: &mut u64,
+    upd: &AvailableUpdate,
+) -> io::Result<()> {
+    let expr = format!(
+        "window.__frameRechargeablesNotifyUpdate && window.__frameRechargeablesNotifyUpdate({}, {}, {});",
+        json_escape_str(&upd.tag),
+        json_escape_str(env!("CARGO_PKG_VERSION")),
+        if upd.is_prerelease { "true" } else { "false" }
+    );
+    cdp_send(
+        ws,
+        next_id,
+        "Runtime.evaluate",
+        Some(&format!(
+            "{{\"expression\":{},\"awaitPromise\":false}}",
+            json_escape_str(&expr)
+        )),
+    )
+}
+
+fn push_update_status(
+    ws: &mut WebSocket,
+    next_id: &mut u64,
+    status: &str,
+    message: &str,
+) -> io::Result<()> {
+    let expr = format!(
+        "window.__frameRechargeablesOnUpdateStatus && window.__frameRechargeablesOnUpdateStatus({}, {});",
+        json_escape_str(status),
+        json_escape_str(message)
+    );
+    cdp_send(
+        ws,
+        next_id,
+        "Runtime.evaluate",
+        Some(&format!(
+            "{{\"expression\":{},\"awaitPromise\":false}}",
+            json_escape_str(&expr)
+        )),
+    )
+}
+
+fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Result<()> {
     log(&format!("Connecting to SharedJSContext: {}", ws_url));
     let mut ws = WebSocket::connect(ws_url)?;
     let mut next_id = 1u64;
@@ -975,13 +1500,18 @@ fn run_session(ws_url: &str) -> io::Result<()> {
     let mut last_chem = read_chemistry();
     let mut last_mtime = config_mtime();
     let mut last_config_poll = Instant::now();
+    let mut sent_update_tag: Option<String> = None;
+    let (update_status_tx, update_status_rx) = mpsc::channel::<(String, String)>();
+
     let script = build_inject_script();
     let script_escaped = json_escape_str(&script);
-    let binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_NAME));
+    let chem_binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_NAME));
+    let update_binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_APPLY_UPDATE));
 
     cdp_send(&mut ws, &mut next_id, "Runtime.enable", None)?;
     cdp_send(&mut ws, &mut next_id, "Page.enable", None)?;
-    cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&binding_params))?;
+    cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
+    cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
     cdp_send(
         &mut ws,
         &mut next_id,
@@ -994,9 +1524,40 @@ fn run_session(ws_url: &str) -> io::Result<()> {
         "Runtime.evaluate",
         Some(&format!("{{\"expression\":{},\"awaitPromise\":false}}", script_escaped)),
     )?;
+    push_update_status(
+        &mut ws,
+        &mut next_id,
+        "complete",
+        &format!("v{}", env!("CARGO_PKG_VERSION")),
+    )?;
     log("Sent Battery Chemistry UI injection commands to SharedJSContext");
 
     loop {
+        while let Ok((status, message)) = update_status_rx.try_recv() {
+            push_update_status(&mut ws, &mut next_id, &status, &message)?;
+        }
+
+        if let Ok(guard) = update_state.available.lock() {
+            if let Some(upd) = guard.as_ref().cloned() {
+                drop(guard);
+                let already_sent = sent_update_tag.as_deref() == Some(upd.tag.as_str());
+                let already_notified = !upd.force_notify
+                    && read_notified_version().as_deref() == Some(upd.tag.as_str());
+                if !already_sent && !already_notified {
+                    if !upd.force_notify {
+                        if let Err(e) = write_notified_version(&upd.tag) {
+                            log(&format!("Failed to record notified_version: {}", e));
+                        }
+                    }
+                    push_update_notification(&mut ws, &mut next_id, &upd)?;
+                    log(&format!("Sent native update notification for {}", upd.tag));
+                    sent_update_tag = Some(upd.tag);
+                } else if !already_sent {
+                    sent_update_tag = Some(upd.tag);
+                }
+            }
+        }
+
         let maybe_raw = ws.recv_text_or_tick()?;
         if last_config_poll.elapsed() >= WS_POLL_INTERVAL {
             last_config_poll = Instant::now();
@@ -1039,15 +1600,58 @@ fn run_session(ws_url: &str) -> io::Result<()> {
 
         if method == "Runtime.bindingCalled" {
             if let Some(params) = msg.get("params") {
-                if params.get("name").and_then(Json::as_str) == Some(BINDING_NAME) {
-                    if let Some(payload) = params.get("payload").and_then(Json::as_str) {
-                        match write_chemistry(payload) {
+                let name = params.get("name").and_then(Json::as_str);
+                let payload = params.get("payload").and_then(Json::as_str);
+                if name == Some(BINDING_NAME) {
+                    if let Some(val) = payload {
+                        match write_chemistry(val) {
                             Ok(Some(saved)) => {
                                 last_chem = saved;
                                 last_mtime = config_mtime();
                             }
                             Ok(None) => {}
                             Err(e) => log(&format!("Error saving chemistry: {}", e)),
+                        }
+                    }
+                } else if name == Some(BINDING_APPLY_UPDATE) {
+                    if let Some(requested_tag) = payload {
+                        let expected = update_state
+                            .available
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        let valid = expected
+                            .as_ref()
+                            .map(|u| u.tag == requested_tag && is_valid_release_tag(requested_tag))
+                            .unwrap_or(false);
+                        if !valid {
+                            log(&format!("Ignoring unexpected update request: {}", requested_tag));
+                            push_update_status(
+                                &mut ws,
+                                &mut next_id,
+                                "error",
+                                "Requested update version is no longer valid.",
+                            )?;
+                        } else if update_state
+                            .updating
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            let tag_owned = requested_tag.to_string();
+                            let tx = update_status_tx.clone();
+                            let state_clone = Arc::clone(update_state);
+                            log(&format!("Starting verified update to {}", tag_owned));
+                            thread::spawn(move || match run_verified_update(&tag_owned) {
+                                Ok(()) => {
+                                    log(&format!("Updater unit started for {}", tag_owned));
+                                    let _ = tx.send(("started".to_string(), tag_owned));
+                                }
+                                Err(e) => {
+                                    log(&format!("Update to {} failed: {}", tag_owned, e));
+                                    state_clone.updating.store(false, Ordering::SeqCst);
+                                    let _ = tx.send(("error".to_string(), e));
+                                }
+                            });
                         }
                     }
                 }
@@ -1083,7 +1687,8 @@ fn run_session(ws_url: &str) -> io::Result<()> {
             last_mtime = config_mtime();
             last_config_poll = Instant::now();
             let reload_script = json_escape_str(&build_inject_script());
-            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&binding_params))?;
+            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
+            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
             cdp_send(
                 &mut ws,
                 &mut next_id,
@@ -1095,7 +1700,8 @@ fn run_session(ws_url: &str) -> io::Result<()> {
             last_chem = chem;
             last_mtime = config_mtime();
             last_config_poll = Instant::now();
-            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&binding_params))?;
+            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
+            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
             push_chemistry_to_host(&mut ws, &mut next_id, chem)?;
         }
     }
@@ -1115,9 +1721,12 @@ fn main() {
         config_file().display()
     ));
 
+    let update_state = Arc::new(SharedUpdateState::new());
+    spawn_update_checker(Arc::clone(&update_state));
+
     loop {
         if let Some(ws_url) = find_shared_js_target(port) {
-            if let Err(e) = run_session(&ws_url) {
+            if let Err(e) = run_session(&ws_url, &update_state) {
                 log(&format!("CDP session ended ({}); reconnecting in 3s...", e));
             }
         }
@@ -1169,6 +1778,9 @@ mod tests {
         assert!(script.contains("bIsLeftController"));
         assert!(script.contains("dropDownControlRef"));
         assert!(script.contains("Battery Chemistry"));
+        assert!(script.contains("#Notification_SystemUpdateAvailable_Title"));
+        assert!(script.contains("__frameRechargeablesNotifyUpdate"));
+        assert!(script.contains("__frameRechargeablesApplyUpdate"));
     }
 
     #[test]
@@ -1344,5 +1956,56 @@ mod tests {
             .expect("connect");
         assert_eq!(ws.recv_text().expect("recv"), "ok");
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_semver_ordering_and_prereleases() {
+        let v015 = SemVer::parse("v0.1.5").unwrap();
+        let rc2 = SemVer::parse("v0.1.6-rc.2").unwrap();
+        let rc10 = SemVer::parse("v0.1.6-rc.10").unwrap();
+        let v016 = SemVer::parse("0.1.6").unwrap();
+        let next_rc = SemVer::parse("v0.1.7-rc.1").unwrap();
+
+        assert!(!v015.is_prerelease());
+        assert!(rc2.is_prerelease());
+        assert!(v015 < rc2);
+        assert!(rc2 < rc10);
+        assert!(rc10 < v016);
+        assert!(v016 < next_rc);
+
+        assert!(is_valid_release_tag("v0.1.6-rc.5"));
+        assert!(is_valid_release_tag("v1.2.3"));
+        assert!(!is_valid_release_tag("0.1.6"));
+        assert!(!is_valid_release_tag("v0.1.6;rm -rf /"));
+    }
+
+    #[test]
+    fn test_release_selection_stable_vs_prerelease() {
+        let releases = r#"[
+            {"tag_name": "v0.1.7-rc.1", "draft": false, "prerelease": true},
+            {"tag_name": "v0.1.6-rc.6", "draft": false, "prerelease": true},
+            {"tag_name": "v0.1.6-rc.5", "draft": false, "prerelease": true},
+            {"tag_name": "v0.1.6", "draft": true, "prerelease": false},
+            {"tag_name": "v0.1.5", "draft": false, "prerelease": false}
+        ]"#;
+
+        // Stable user on 0.1.5 ignores prereleases and drafts
+        let stable_cur = SemVer::parse("0.1.5").unwrap();
+        assert_eq!(select_best_release_from_json(releases, &stable_cur, false), None);
+
+        // Prerelease user on 0.1.6-rc.5 receives the newest non-draft prerelease (v0.1.7-rc.1)
+        let pre_cur = SemVer::parse("0.1.6-rc.5").unwrap();
+        let picked = select_best_release_from_json(releases, &pre_cur, true).unwrap();
+        assert_eq!(picked.tag, "v0.1.7-rc.1");
+        assert!(picked.is_prerelease);
+
+        // Prerelease user on 0.1.6-rc.5 also gets promoted to final stable 0.1.6 once published
+        let with_stable = r#"[
+            {"tag_name": "v0.1.6", "draft": false, "prerelease": false},
+            {"tag_name": "v0.1.6-rc.5", "draft": false, "prerelease": true}
+        ]"#;
+        let promoted = select_best_release_from_json(with_stable, &pre_cur, true).unwrap();
+        assert_eq!(promoted.tag, "v0.1.6");
+        assert!(!promoted.is_prerelease);
     }
 }

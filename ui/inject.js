@@ -36,6 +36,8 @@
   let wpReq = null;
   let ReactMod = null;
   let DropdownItemComp = null;
+  let ConfirmModalComp = null;
+  let ShowModalFn = null;
   let SafeBoundaryComp = null;
   let esmScanPromise = null;
   let esmScanPending = false;
@@ -43,6 +45,8 @@
   let jsxHooked = false;
   let installed = false;
   let perfObs = null;
+  let activeUpdateNotifTag = null;
+  let modalOpen = false;
 
   const patchedJsxMods = new WeakSet();
   const checkedFns = new WeakSet();
@@ -51,6 +55,7 @@
   const scannedEsmUrls = new Set();
   const failedEsmCounts = new Map();
   const dropdownWaiters = new Set();
+  const updateStatusListeners = new Set();
 
   function disconnectPerfObserver() {
     if (perfObs) {
@@ -597,6 +602,388 @@
     };
   }
 
+  function isConfirmModalFn(v) {
+    if (typeof v !== "function") return false;
+    let src = "";
+    try {
+      src = Function.prototype.toString.call(v);
+    } catch (_) {
+      return false;
+    }
+    return (
+      src.includes("strOKButtonText") &&
+      src.includes("strCancelButtonText") &&
+      src.includes("bAlertDialog") &&
+      src.includes("bProgressDialog")
+    );
+  }
+
+  function isShowModalFn(v) {
+    if (typeof v !== "function") return false;
+    let src = "";
+    try {
+      src = Function.prototype.toString.call(v);
+    } catch (_) {
+      return false;
+    }
+    return (
+      src.includes("bForcePopOut") &&
+      src.includes("bNeverPopOut") &&
+      src.includes("Dialog_DefaultWindowTitle")
+    );
+  }
+
+  function inspectExportsForModalApis(exp) {
+    if ((ConfirmModalComp && ShowModalFn) || !exp || typeof exp !== "object") {
+      return !!(ConfirmModalComp && ShowModalFn);
+    }
+    let keys;
+    try {
+      keys = Object.keys(exp);
+    } catch (_) {
+      return false;
+    }
+    for (const k of keys) {
+      if (ConfirmModalComp && ShowModalFn) break;
+      let v;
+      try {
+        v = exp[k];
+      } catch (_) {
+        continue;
+      }
+      if (!ConfirmModalComp && isConfirmModalFn(v)) {
+        ConfirmModalComp = v;
+        console.log(LOG, "Found native ConfirmModal component");
+      } else if (!ShowModalFn && isShowModalFn(v)) {
+        ShowModalFn = v;
+        console.log(LOG, "Found native showModal function");
+      }
+    }
+    return !!(ConfirmModalComp && ShowModalFn);
+  }
+
+  async function findModalApisAsync() {
+    if (ConfirmModalComp && ShowModalFn) return true;
+
+    const req = captureWebpackRequire();
+    if (req && (req.c || req.m)) {
+      for (const exp of iterWebpackCachedExports(req)) {
+        if (inspectExportsForModalApis(exp)) return true;
+      }
+      if (req.m) {
+        const candidates = iterWebpackFactoryExports(req, function (src) {
+          return (
+            (src.includes("strOKButtonText") && src.includes("bProgressDialog")) ||
+            (src.includes("bForcePopOut") && src.includes("Dialog_DefaultWindowTitle"))
+          );
+        });
+        for (const exp of candidates) {
+          if (inspectExportsForModalApis(exp)) return true;
+        }
+      }
+    }
+
+    const urls = collectEsmUrls();
+    urls.sort(function (a, b) {
+      const aDlg = a.includes("/dialogs") ? 0 : 1;
+      const bDlg = b.includes("/dialogs") ? 0 : 1;
+      return aDlg - bDlg;
+    });
+    for (const url of urls) {
+      if (ConfirmModalComp && ShowModalFn) return true;
+      let mod;
+      try {
+        mod = await import(url);
+      } catch (_) {
+        continue;
+      }
+      if (!mod || typeof mod !== "object") continue;
+      if (inspectExportsForModalApis(mod)) return true;
+      if (mod.default && inspectExportsForModalApis(mod.default)) return true;
+    }
+    return !!(ConfirmModalComp && ShowModalFn);
+  }
+
+  function getModalOwnerWindow(ev) {
+    const store = window.SteamUIStore;
+    return (
+      (store &&
+        store.WindowStore &&
+        store.WindowStore.VRGamepadUIMainWindowInstance &&
+        store.WindowStore.VRGamepadUIMainWindowInstance.BrowserWindow) ||
+      (store && store.ActiveWindowInstance && store.ActiveWindowInstance.BrowserWindow) ||
+      (store &&
+        store.WindowStore &&
+        store.WindowStore.GamepadUIMainWindowInstance &&
+        store.WindowStore.GamepadUIMainWindowInstance.BrowserWindow) ||
+      (ev &&
+        ev.currentTarget &&
+        ev.currentTarget.ownerDocument &&
+        ev.currentTarget.ownerDocument.defaultView) ||
+      window
+    );
+  }
+
+  function UpdateConfirmModal(props) {
+    const info = props.info;
+    const group = props.group;
+    const closeModal = props.closeModal;
+
+    const phaseTuple = ReactMod.useState("confirm");
+    const phase = phaseTuple[0];
+    const setPhase = phaseTuple[1];
+
+    const errTuple = ReactMod.useState("");
+    const errorMsg = errTuple[0];
+    const setErrorMsg = errTuple[1];
+
+    ReactMod.useEffect(function () {
+      const onStatus = function (status, msg) {
+        if (status === "started") {
+          try {
+            if (group && window.NotificationStore && typeof window.NotificationStore.RemoveGroupFromTray === "function") {
+              window.NotificationStore.RemoveGroupFromTray(group);
+            }
+          } catch (_) {}
+          setPhase("installing");
+        } else if (status === "complete") {
+          if (typeof closeModal === "function") {
+            closeModal();
+          }
+        } else if (status === "error") {
+          setErrorMsg(msg || "Update failed.");
+          setPhase("error");
+        }
+      };
+      updateStatusListeners.add(onStatus);
+      return function () {
+        updateStatusListeners.delete(onStatus);
+      };
+    }, [closeModal, group]);
+
+    ReactMod.useEffect(function () {
+      return function () {
+        modalOpen = false;
+      };
+    }, []);
+
+    if (!ConfirmModalComp) return null;
+
+    if (phase === "updating" || phase === "installing") {
+      return ReactMod.createElement(ConfirmModalComp, {
+        closeModal: closeModal,
+        bProgressDialog: true,
+        bDisableBackgroundDismiss: true,
+        strTitle: "Updating frame-rechargeables",
+        strDescription:
+          phase === "installing"
+            ? "Installing " + info.latestTag + "... SteamVR will restart shortly."
+            : "Downloading and verifying " + info.latestTag + "...",
+      });
+    }
+
+    if (phase === "error") {
+      return ReactMod.createElement(ConfirmModalComp, {
+        closeModal: closeModal,
+        bAlertDialog: true,
+        bDestructiveWarning: true,
+        strTitle: "Update Failed",
+        strDescription: errorMsg,
+        strOKButtonText: "Close",
+      });
+    }
+
+    const label = info.isPrerelease ? info.latestTag + " (pre-release)" : info.latestTag;
+    return ReactMod.createElement(ConfirmModalComp, {
+      closeModal: closeModal,
+      bCloseAfterOK: false,
+      strTitle: "Update frame-rechargeables",
+      strDescription:
+        "Update from v" +
+        info.currentVersion +
+        " to " +
+        label +
+        "? SteamVR will briefly restart to apply the update.",
+      strOKButtonText: "Update Now",
+      strCancelButtonText: "Later",
+      onOK: function () {
+        setPhase("updating");
+        try {
+          if (typeof window.__frameRechargeablesApplyUpdate === "function") {
+            window.__frameRechargeablesApplyUpdate(info.latestTag);
+          } else {
+            setErrorMsg("Updater host binding is not available.");
+            setPhase("error");
+          }
+        } catch (err) {
+          setErrorMsg(String(err));
+          setPhase("error");
+        }
+      },
+    });
+  }
+
+  function openUpdateModal(info, group, ev) {
+    if (modalOpen || !ReactMod) return;
+    modalOpen = true;
+    const ownerWindow = getModalOwnerWindow(ev);
+    findModalApisAsync()
+      .then(function (ok) {
+        if (!ok || !ConfirmModalComp || !ShowModalFn) {
+          modalOpen = false;
+          console.warn(LOG, "Native ConfirmModal/showModal not found");
+          return;
+        }
+        const modalEl = ReactMod.createElement(UpdateConfirmModal, {
+          info: info,
+          group: group,
+        });
+        ShowModalFn(modalEl, ownerWindow, {
+          strTitle: "Update frame-rechargeables",
+          bNeverPopOut: true,
+          fnOnClose: function () {
+            modalOpen = false;
+          },
+        });
+      })
+      .catch(function (err) {
+        modalOpen = false;
+        console.error(LOG, "Failed to open update modal:", err);
+      });
+  }
+
+  function makeWrappedSystemUpdateNotif(OrigSystemUpdateNotif) {
+    return function FrameRechargeablesSystemUpdateWrapper(props) {
+      const origResult = OrigSystemUpdateNotif(props);
+      const group = props && props.group;
+      const notif = group && group.notifications && group.notifications[0];
+      const custom = notif && notif.__frameRechargeablesUpdate;
+      if (!custom || !origResult || !ReactMod || typeof ReactMod.cloneElement !== "function") {
+        return origResult;
+      }
+      try {
+        const p = origResult.props || {};
+        const onActivate = function (ev) {
+          openUpdateModal(custom, group, ev);
+        };
+        /* Popup toast (ShortTemplate): direct string title and body props */
+        if (typeof p.title === "string" && typeof p.body === "string") {
+          return ReactMod.cloneElement(origResult, {
+            title: custom.title,
+            body: custom.shortBody,
+            onActivate: onActivate,
+          });
+        }
+        /* QAM Notifications tab (StandardTemplate): [Header, Body] children */
+        if (Array.isArray(p.children) && p.children.length >= 2) {
+          const nextChildren = p.children.slice();
+          if (nextChildren[0] && nextChildren[0].props) {
+            nextChildren[0] = ReactMod.cloneElement(nextChildren[0], {
+              title: custom.title,
+            });
+          }
+          if (nextChildren[1] && nextChildren[1].props) {
+            nextChildren[1] = ReactMod.cloneElement(nextChildren[1], {
+              children: custom.body,
+            });
+          }
+          return ReactMod.cloneElement(origResult, {
+            onActivate: onActivate,
+            children: nextChildren,
+          });
+        }
+      } catch (err) {
+        console.error(LOG, "Failed to customize native update notification:", err);
+      }
+      return origResult;
+    };
+  }
+
+  function dispatchUpdateNotification(info, retriesLeft) {
+    const store = window.NotificationStore;
+    if (!installed || !store || typeof store.ProcessNotification !== "function") {
+      if (retriesLeft > 0) {
+        setTimeout(function () {
+          dispatchUpdateNotification(info, retriesLeft - 1);
+        }, 500);
+      } else {
+        console.warn(LOG, "NotificationStore unavailable; skipped update toast for", info.latestTag);
+      }
+      return;
+    }
+
+    if (activeUpdateNotifTag === info.latestTag) {
+      return;
+    }
+    activeUpdateNotifTag = info.latestTag;
+
+    try {
+      if (Array.isArray(store.m_rgNotificationTray) && typeof store.RemoveGroupFromTray === "function") {
+        const stale = store.m_rgNotificationTray.filter(function (g) {
+          return g && g.notifications && g.notifications[0] && g.notifications[0].__frameRechargeablesUpdate;
+        });
+        for (const g of stale) {
+          store.RemoveGroupFromTray(g);
+        }
+      }
+
+      const nextId =
+        typeof store.m_nNextTestNotificationID === "number"
+          ? store.m_nNextTestNotificationID++
+          : Math.floor(Date.now() / 1000);
+      const notif = {
+        notificationID: nextId,
+        rtCreated: Math.floor(Date.now() / 1000),
+        eType: 7,
+        nToastDurationMS: 8000,
+        eSource: 1,
+        bNewIndicator: true,
+        data: {
+          type: function () {
+            return 1;
+          },
+        },
+        __frameRechargeablesUpdate: info,
+      };
+      const targetInfo = {
+        showToast: true,
+        sound: 6,
+        playSound: true,
+        eFeature: 0,
+        toastDurationMS: 8000,
+        fnTray: function (n, tray) {
+          tray.unshift({ eType: n.eType, notifications: [n] });
+        },
+      };
+      store.ProcessNotification(targetInfo, notif, 0);
+      console.log(LOG, "Dispatched native update notification for", info.latestTag);
+    } catch (err) {
+      console.error(LOG, "Failed to dispatch update notification:", err);
+    }
+  }
+
+  window.__frameRechargeablesNotifyUpdate = function (latestTag, currentVersion, isPrerelease) {
+    if (typeof latestTag !== "string" || !latestTag) return;
+    const label = isPrerelease ? latestTag + " (pre-release)" : latestTag;
+    const info = {
+      latestTag: latestTag,
+      currentVersion: typeof currentVersion === "string" ? currentVersion : "",
+      isPrerelease: !!isPrerelease,
+      title: "frame-rechargeables Update",
+      shortBody: label + " is available",
+      body: "Version " + label + " is available. Select to update.",
+    };
+    dispatchUpdateNotification(info, 60);
+  };
+
+  window.__frameRechargeablesOnUpdateStatus = function (status, message) {
+    for (const fn of updateStatusListeners) {
+      try {
+        fn(status, message);
+      } catch (_) {}
+    }
+  };
+
   function maybeWrapType(type) {
     if (typeof type !== "function" || (type.prototype && type.prototype.isReactComponent)) {
       return type;
@@ -621,6 +1008,17 @@
       wrappedMap.set(wrapped, wrapped);
       checkedFns.add(wrapped);
       console.log(LOG, "Hooked Steam Frame controller Battery settings component");
+      return wrapped;
+    }
+    if (
+      src.includes("#Notification_SystemUpdateAvailable_Title") &&
+      src.includes("#Notification_SystemUpdateRestart_Title")
+    ) {
+      const wrapped = makeWrappedSystemUpdateNotif(type);
+      wrappedMap.set(type, wrapped);
+      wrappedMap.set(wrapped, wrapped);
+      checkedFns.add(wrapped);
+      console.log(LOG, "Hooked native SystemUpdate notification component");
       return wrapped;
     }
     return type;
