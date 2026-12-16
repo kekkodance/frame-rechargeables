@@ -48,7 +48,11 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 
 wait_for_steamvr_health_window() {
-    tracker="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/steamvr-short-session-tracker"
+    uid_runtime="/run/user/$(id -u)"
+    tracker="${uid_runtime}/steamvr-short-session-tracker"
+    if [ ! -f "$tracker" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        tracker="${XDG_RUNTIME_DIR}/steamvr-short-session-tracker"
+    fi
     if [ -f "$tracker" ]; then
         now="$(date +%s 2>/dev/null || printf '0')"
         mtime="$(date +%s -r "$tracker" 2>/dev/null || printf '0')"
@@ -80,7 +84,7 @@ systemctl_user disable --now frame-rechargeables-ui.service 2>/dev/null || true
 pkill -f "${INSTALL_DIR}/frame-rechargeables-ui" 2>/dev/null || true
 
 log "Removing systemd units and drop-ins..."
-rm -f "$UI_SERVICE" "$STEAMVR_DROPIN" "$LEGACY_STEAMVR_DROPIN"
+rm -f "$UI_SERVICE" "${SYSTEMD_USER_DIR}/graphical-session.target.wants/frame-rechargeables-ui.service" "$STEAMVR_DROPIN" "$LEGACY_STEAMVR_DROPIN"
 rmdir "$STEAMVR_DROPIN_DIR" 2>/dev/null || true
 
 log "Removing binaries, cached files, and config..."

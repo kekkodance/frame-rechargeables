@@ -173,9 +173,13 @@ typedef struct {
     IVRPropertiesObj    *real;
 } WrappedProperties;
 
-static WrappedProvider   g_wrapped_provider;
-static WrappedContext    g_wrapped_context;
-static WrappedProperties g_wrapped_props;
+static IVRPropertiesVTable                g_props_vtable;
+static IVRDriverContextVTable             g_ctx_vtable;
+static IServerTrackedDeviceProviderVTable g_provider_vtable;
+
+static WrappedProvider   g_wrapped_provider = { .vtable = &g_provider_vtable, .real = NULL };
+static WrappedContext    g_wrapped_context  = { .vtable = &g_ctx_vtable,      .real = NULL };
+static WrappedProperties g_wrapped_props    = { .vtable = &g_props_vtable,    .real = NULL };
 
 /* ---- Helpers ---- */
 
@@ -523,6 +527,17 @@ static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContai
                     TrackedContainer *tc = find_or_add_container_locked(ulContainer);
                     if (tc) tc->kind = DEV_FRAME_CTRL;
                     pthread_mutex_unlock(&g_lock);
+                } else if (e->prop == Prop_ControllerType_String &&
+                           e->unBufferSize > 0 && ((const char *)e->pvBuffer)[0] != '\0') {
+                    pthread_mutex_lock(&g_lock);
+                    for (int k = 0; k < g_container_count; k++) {
+                        if (g_containers[k].container == ulContainer) {
+                            g_containers[k].kind = DEV_UNKNOWN;
+                            g_containers[k].has_battery = false;
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&g_lock);
                 }
             } else if (e->prop == Prop_DeviceBatteryPercentage_Float &&
                        e->unTag == k_unFloatPropertyTag &&
@@ -587,7 +602,8 @@ static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContai
             e->unTag == k_unFloatPropertyTag &&
             e->unBufferSize == sizeof(float) &&
             e->pvBuffer) {
-            float raw_pct = *(const float *)e->pvBuffer;
+            float raw_pct;
+            memcpy(&raw_pct, e->pvBuffer, sizeof(float));
             if (tc) {
                 tc->has_battery = true;
                 tc->last_raw_pct = raw_pct;
@@ -640,7 +656,6 @@ static void *ctx_GetGenericInterface(void *self, const char *pchInterfaceVersion
     void *iface = real->vtable->GetGenericInterface(real, pchInterfaceVersion, peError);
     if (iface && pchInterfaceVersion && strcmp(pchInterfaceVersion, "IVRProperties_001") == 0) {
         pthread_mutex_lock(&g_lock);
-        g_wrapped_props.vtable = &g_props_vtable;
         __atomic_store_n(&g_wrapped_props.real, (IVRPropertiesObj *)iface, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&g_lock);
         start_watcher_once();
@@ -667,7 +682,6 @@ static EVRInitError provider_Init(void *self, void *pDriverContext) {
     if (!real) return 1;
     __atomic_store_n(&g_replay_needed, false, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_lock);
-    g_wrapped_context.vtable = &g_ctx_vtable;
     __atomic_store_n(&g_wrapped_context.real, (IVRDriverContextObj *)pDriverContext, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_lock);
     return real->vtable->Init(real, &g_wrapped_context);
@@ -738,9 +752,9 @@ static IServerTrackedDeviceProviderVTable g_provider_vtable = {
 
 static void *wrapped_HmdDriverFactory(const char *pInterfaceName, int *pReturnCode) {
     void *(*real_factory)(const char *, int *) = __atomic_load_n(&g_real_factory, __ATOMIC_ACQUIRE);
+    if (!real_factory) return NULL;
     void *obj = real_factory(pInterfaceName, pReturnCode);
     if (obj && pInterfaceName && strcmp(pInterfaceName, "IServerTrackedDeviceProvider_004") == 0) {
-        g_wrapped_provider.vtable = &g_provider_vtable;
         __atomic_store_n(&g_wrapped_provider.real, (IServerTrackedDeviceProviderObj *)obj, __ATOMIC_RELEASE);
         return &g_wrapped_provider;
     }
@@ -765,8 +779,9 @@ static void *(*get_real_dlsym(void))(void *, const char *) {
     return fn;
 }
 
-#define MAX_RTLD_NEXT_CANDIDATES 256
-#define RTLD_PATH_ARENA_SIZE     8192
+#define MAX_STARTUP_OBJS 512
+#define RTLD_BATCH_CAP   32
+#define RTLD_BATCH_ARENA 4096
 
 typedef struct {
     uintptr_t base;
@@ -774,9 +789,11 @@ typedef struct {
     uintptr_t text_end;
 } StartupObj;
 
-static StartupObj g_startup_objs[MAX_RTLD_NEXT_CANDIDATES];
-static size_t     g_startup_count = 0;
-static int        g_startup_init_state = 0; /* 0 = uninit, 1 = initing, 2 = ready */
+static StartupObj     g_startup_objs[MAX_STARTUP_OBJS];
+static size_t         g_startup_count = 0;
+static int            g_self_startup_idx = -1;
+static bool           g_has_preload_before_self = false;
+static pthread_once_t g_startup_once = PTHREAD_ONCE_INIT;
 
 static bool addr_in_phdr(const struct dl_phdr_info *info, uintptr_t addr) {
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
@@ -794,7 +811,7 @@ static bool addr_in_phdr(const struct dl_phdr_info *info, uintptr_t addr) {
 static int record_startup_objs_cb(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size;
     (void)data;
-    if (g_startup_count >= MAX_RTLD_NEXT_CANDIDATES) {
+    if (g_startup_count >= MAX_STARTUP_OBJS) {
         return 1;
     }
     uintptr_t lo = UINTPTR_MAX;
@@ -808,6 +825,14 @@ static int record_startup_objs_cb(struct dl_phdr_info *info, size_t size, void *
         if (e > hi) hi = e;
     }
     if (lo < hi) {
+        if (g_self_startup_idx < 0) {
+            if (addr_in_phdr(info, (uintptr_t)&g_wrapped_provider)) {
+                g_self_startup_idx = (int)g_startup_count;
+            } else if (info->dlpi_name && info->dlpi_name[0] &&
+                       strncmp(info->dlpi_name, "linux-vdso", 10) != 0) {
+                g_has_preload_before_self = true;
+            }
+        }
         g_startup_objs[g_startup_count].base = (uintptr_t)info->dlpi_addr;
         g_startup_objs[g_startup_count].text_start = lo;
         g_startup_objs[g_startup_count].text_end = hi;
@@ -816,23 +841,18 @@ static int record_startup_objs_cb(struct dl_phdr_info *info, size_t size, void *
     return 0;
 }
 
+static void record_startup_objs_once(void) {
+    g_startup_count = 0;
+    g_self_startup_idx = -1;
+    g_has_preload_before_self = false;
+    dl_iterate_phdr(record_startup_objs_cb, NULL);
+}
+
 static void ensure_startup_objs_recorded(void) {
-    if (__atomic_load_n(&g_startup_init_state, __ATOMIC_ACQUIRE) == 2) {
-        return;
-    }
-    int expected = 0;
-    if (__atomic_compare_exchange_n(&g_startup_init_state, &expected, 1,
-                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        g_startup_count = 0;
-        dl_iterate_phdr(record_startup_objs_cb, NULL);
-        __atomic_store_n(&g_startup_init_state, 2, __ATOMIC_RELEASE);
-    }
+    pthread_once(&g_startup_once, record_startup_objs_once);
 }
 
 static int find_startup_index(uintptr_t addr) {
-    if (__atomic_load_n(&g_startup_init_state, __ATOMIC_ACQUIRE) != 2) {
-        return -1;
-    }
     for (size_t i = 0; i < g_startup_count; i++) {
         if (addr >= g_startup_objs[i].text_start && addr < g_startup_objs[i].text_end) {
             return (int)i;
@@ -842,15 +862,77 @@ static int find_startup_index(uintptr_t addr) {
 }
 
 static bool is_startup_base(uintptr_t base) {
-    if (__atomic_load_n(&g_startup_init_state, __ATOMIC_ACQUIRE) != 2) {
-        return false;
-    }
     for (size_t i = 0; i < g_startup_count; i++) {
         if (g_startup_objs[i].base == base) {
             return true;
         }
     }
     return false;
+}
+
+static void strip_self_from_ld_preload(void) {
+    const char *ldp = getenv("LD_PRELOAD");
+    if (!ldp || !ldp[0]) return;
+
+    Dl_info self_info;
+    const char *self_path = NULL;
+    size_t self_path_len = 0;
+    if (dladdr(&g_wrapped_provider, &self_info) && self_info.dli_fname && self_info.dli_fname[0]) {
+        self_path = self_info.dli_fname;
+        self_path_len = strlen(self_path);
+    }
+
+    static const char kSelfBase[] = "libframe_rechargeables.so";
+    const size_t kSelfBaseLen = sizeof(kSelfBase) - 1;
+
+    char out[4096];
+    size_t out_len = 0;
+    bool removed = false;
+    const char *p = ldp;
+
+    while (*p) {
+        while (*p == ':' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *tok = p;
+        while (*p && *p != ':' && *p != ' ' && *p != '\t') p++;
+        size_t len = (size_t)(p - tok);
+
+        const char *base = tok;
+        size_t base_len = len;
+        for (size_t j = 0; j < len; j++) {
+            if (tok[j] == '/') {
+                base = tok + j + 1;
+                base_len = len - j - 1;
+            }
+        }
+
+        bool is_self = (base_len == kSelfBaseLen && memcmp(base, kSelfBase, kSelfBaseLen) == 0);
+        if (!is_self && self_path && len == self_path_len && memcmp(tok, self_path, len) == 0) {
+            is_self = true;
+        }
+        if (is_self) {
+            removed = true;
+            continue;
+        }
+
+        size_t need = len + (out_len > 0 ? 1 : 0);
+        if (out_len + need >= sizeof(out)) {
+            return;
+        }
+        if (out_len > 0) {
+            out[out_len++] = ':';
+        }
+        memcpy(out + out_len, tok, len);
+        out_len += len;
+    }
+
+    if (!removed) return;
+    if (out_len == 0) {
+        unsetenv("LD_PRELOAD");
+    } else {
+        out[out_len] = '\0';
+        setenv("LD_PRELOAD", out, 1);
+    }
 }
 
 __attribute__((constructor))
@@ -863,6 +945,7 @@ static void frame_rechargeables_init(void) {
         exe[n] = '\0';
         if (path_basename_eq(exe, "vrserver")) {
             init_config_paths();
+            strip_self_from_ld_preload();
             __atomic_store_n(&g_is_vrserver, true, __ATOMIC_RELEASE);
         }
     }
@@ -874,6 +957,9 @@ typedef struct {
     bool       found_caller;
     bool       skip_self;
     bool       startup_only;
+    bool       has_more;
+    size_t     skip;
+    size_t     seen;
     uintptr_t *bases;
     uint16_t  *name_off;
     char      *arena;
@@ -903,19 +989,28 @@ static int collect_after_caller_cb(struct dl_phdr_info *info, size_t size, void 
     if (w->startup_only && !is_startup_base((uintptr_t)info->dlpi_addr)) {
         return 0;
     }
-    if (w->count >= w->cap) {
-        return 1;
+
+    if (w->seen < w->skip) {
+        w->seen++;
+        return 0;
     }
 
     size_t nlen = strlen(info->dlpi_name);
-    if (nlen + 1 > w->arena_cap - w->arena_used) {
+    if (nlen + 1 > w->arena_cap) {
+        w->seen++;
         return 0;
     }
+    if (w->count >= w->cap || nlen + 1 > w->arena_cap - w->arena_used) {
+        w->has_more = true;
+        return 1;
+    }
+
     w->bases[w->count] = (uintptr_t)info->dlpi_addr;
     w->name_off[w->count] = (uint16_t)w->arena_used;
     memcpy(w->arena + w->arena_used, info->dlpi_name, nlen + 1);
     w->arena_used += nlen + 1;
     w->count++;
+    w->seen++;
     return 0;
 }
 
@@ -923,60 +1018,92 @@ __attribute__((noinline))
 static void *resolve_after_caller_slow(void *caller, const char *symbol,
                                        void *(*real_dlsym)(void *, const char *),
                                        bool startup_only) {
-    /* Compact stack arena (~10.5 KiB total, zero heap, copies paths while
-     * dl_iterate_phdr holds glibc's loader lock so dlclose() cannot UAF). */
-    uintptr_t bases[MAX_RTLD_NEXT_CANDIDATES];
-    uint16_t  name_off[MAX_RTLD_NEXT_CANDIDATES];
-    char      arena[RTLD_PATH_ARENA_SIZE];
-    RtldNextWalk walk;
-    memset(&walk, 0, sizeof(walk));
-    walk.caller_addr = (uintptr_t)caller;
-    walk.self_addr = (uintptr_t)&resolve_after_caller_slow;
-    walk.skip_self = (strcmp(symbol, "dlsym") == 0);
-    walk.startup_only = startup_only;
-    walk.bases = bases;
-    walk.name_off = name_off;
-    walk.arena = arena;
-    walk.arena_cap = sizeof(arena);
-    walk.cap = MAX_RTLD_NEXT_CANDIDATES;
+    /* Paginated stack batch (~4.5 KiB total, zero heap, unbounded DSO count). */
+    uintptr_t bases[RTLD_BATCH_CAP];
+    uint16_t  name_off[RTLD_BATCH_CAP];
+    char      arena[RTLD_BATCH_ARENA];
+    size_t    skip = 0;
 
-    dl_iterate_phdr(collect_after_caller_cb, &walk);
+    for (;;) {
+        RtldNextWalk walk;
+        memset(&walk, 0, sizeof(walk));
+        walk.caller_addr = (uintptr_t)caller;
+        walk.self_addr = (uintptr_t)&g_wrapped_provider;
+        walk.skip_self = (strcmp(symbol, "dlsym") == 0);
+        walk.startup_only = startup_only;
+        walk.skip = skip;
+        walk.bases = bases;
+        walk.name_off = name_off;
+        walk.arena = arena;
+        walk.arena_cap = sizeof(arena);
+        walk.cap = RTLD_BATCH_CAP;
 
-    for (size_t i = 0; i < walk.count; i++) {
-        void *h = dlopen(arena + name_off[i], RTLD_LAZY | RTLD_NOLOAD);
-        if (!h) continue;
-        void *sym = real_dlsym(h, symbol);
-        if (sym) {
-            Dl_info sym_info;
-            if (dladdr(sym, &sym_info) && (uintptr_t)sym_info.dli_fbase == bases[i]) {
-                dlclose(h);
-                (void)dlerror();
-                return sym;
+        dl_iterate_phdr(collect_after_caller_cb, &walk);
+
+        for (size_t i = 0; i < walk.count; i++) {
+            void *h = dlopen(arena + name_off[i], RTLD_LAZY | RTLD_NOLOAD);
+            if (!h) continue;
+            void *sym = real_dlsym(h, symbol);
+            if (sym) {
+                Dl_info sym_info;
+                if (dladdr(sym, &sym_info) && (uintptr_t)sym_info.dli_fbase == bases[i]) {
+                    dlclose(h);
+                    (void)dlerror();
+                    return sym;
+                }
             }
+            dlclose(h);
         }
-        dlclose(h);
+
+        if (!walk.has_more || walk.count == 0) {
+            return NULL;
+        }
+        skip = walk.seen;
     }
-    return NULL;
 }
 
 static void *resolve_rtld_next_from_caller(void *caller, const char *symbol,
                                            void *(*real_dlsym)(void *, const char *)) {
     /* Fast path: libframe_rechargeables.so sits first in LD_PRELOAD, so
      * real_dlsym(RTLD_NEXT, symbol) searches glibc's genuine global scope.
-     * - For dlopen()'d callers (not in g_startup_objs), global-scope lookup is
-     *   already right unless it resolved back into the caller itself (RTLD_GLOBAL).
-     * - For startup/LD_PRELOAD callers (in g_startup_objs), if sym landed in the
-     *   caller or an earlier startup object (e.g. LD_PRELOAD="ours:hookA:hookB"),
-     *   search only startup objects loaded strictly after caller and return NULL
-     *   if none define symbol (avoiding recursion and RTLD_LOCAL leaks). */
+     * - If another library was preloaded before ours and caller sits before us,
+     *   walk startup objects strictly after caller so intervening hooks run.
+     * - For dlopen()'d callers (not in g_startup_objs), if global-scope lookup
+     *   returns NULL, probe caller's own RTLD_LOCAL DT_NEEDED tree.
+     * - For startup/LD_PRELOAD callers, if sym landed in caller or an earlier
+     *   startup object, search only startup objects strictly after caller. */
     ensure_startup_objs_recorded();
+
+    int caller_idx = find_startup_index((uintptr_t)caller);
+    if (caller_idx >= 0 && g_has_preload_before_self &&
+        g_self_startup_idx >= 0 && caller_idx < g_self_startup_idx) {
+        return resolve_after_caller_slow(caller, symbol, real_dlsym, true);
+    }
 
     void *sym = real_dlsym(RTLD_NEXT, symbol);
     if (!sym) {
+        if (caller_idx < 0) {
+            Dl_info caller_info;
+            if (dladdr(caller, &caller_info) && caller_info.dli_fname && caller_info.dli_fname[0]) {
+                void *h = dlopen(caller_info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+                if (h) {
+                    void *local_sym = real_dlsym(h, symbol);
+                    if (local_sym) {
+                        Dl_info sym_info;
+                        if (dladdr(local_sym, &sym_info) &&
+                            sym_info.dli_fbase != caller_info.dli_fbase) {
+                            dlclose(h);
+                            (void)dlerror();
+                            return local_sym;
+                        }
+                    }
+                    dlclose(h);
+                }
+            }
+        }
         return NULL;
     }
 
-    int caller_idx = find_startup_index((uintptr_t)caller);
     if (caller_idx >= 0) {
         int sym_idx = find_startup_index((uintptr_t)sym);
         if (sym_idx >= 0 && sym_idx <= caller_idx) {

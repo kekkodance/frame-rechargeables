@@ -51,6 +51,7 @@
   let disposed = false;
   let installRetryTimer = null;
   let notifRetryTimer = null;
+  let activeModalMountGuard = null;
   let wpReq = null;
   let ReactMod = null;
   let DropdownItemComp = null;
@@ -84,6 +85,10 @@
     if (notifRetryTimer !== null) {
       clearTimeout(notifRetryTimer);
       notifRetryTimer = null;
+    }
+    if (activeModalMountGuard !== null) {
+      clearTimeout(activeModalMountGuard);
+      activeModalMountGuard = null;
     }
     disconnectPerfObserver();
     dropdownWaiters.clear();
@@ -165,10 +170,18 @@
 
   function captureWebpackRequire() {
     if (wpReq) return wpReq;
+    if (typeof window.__frameRechargeablesWpReq === "function") {
+      wpReq = window.__frameRechargeablesWpReq;
+      return wpReq;
+    }
     const chunk = window.webpackChunksteamui;
     if (!Array.isArray(chunk)) return null;
     try {
-      chunk.push([[999987654], {}, (req) => { wpReq = req; }]);
+      const chunkId = 999987654 + Math.floor(Math.random() * 1000000);
+      chunk.push([[chunkId], {}, (req) => { wpReq = req; }]);
+      if (typeof wpReq === "function") {
+        window.__frameRechargeablesWpReq = wpReq;
+      }
     } catch (err) {
       console.error(LOG, "Failed to capture webpack require:", err);
     }
@@ -314,9 +327,16 @@
       return true;
     }
 
-    function patchedJsx(type, props, ...rest) {
-      if (disposed) return origJsx(type, props, ...rest);
-      return origJsx(maybeWrapType(type), props, ...rest);
+    function patchedJsx(type, props, key) {
+      if (disposed) {
+        if (arguments.length <= 3) return origJsx(type, props, key);
+        return origJsx.apply(null, arguments);
+      }
+      const wrapped = maybeWrapType(type);
+      if (arguments.length <= 3) return origJsx(wrapped, props, key);
+      const args = Array.prototype.slice.call(arguments);
+      args[0] = wrapped;
+      return origJsx.apply(null, args);
     }
     patchedJsx.__frameRechargeablesInstance = instanceId;
 
@@ -325,9 +345,16 @@
       patchedEntries.push({ mod: jsxMod, key: "jsx", wrapper: patchedJsx, original: origJsx });
     }
     if (typeof origJsxs === "function") {
-      function patchedJsxs(type, props, ...rest) {
-        if (disposed) return origJsxs(type, props, ...rest);
-        return origJsxs(maybeWrapType(type), props, ...rest);
+      function patchedJsxs(type, props, key) {
+        if (disposed) {
+          if (arguments.length <= 3) return origJsxs(type, props, key);
+          return origJsxs.apply(null, arguments);
+        }
+        const wrapped = maybeWrapType(type);
+        if (arguments.length <= 3) return origJsxs(wrapped, props, key);
+        const args = Array.prototype.slice.call(arguments);
+        args[0] = wrapped;
+        return origJsxs.apply(null, args);
       }
       patchedJsxs.__frameRechargeablesInstance = instanceId;
       const jsxsOk = setModuleProp(jsxMod, "jsxs", patchedJsxs);
@@ -375,7 +402,11 @@
         })
       );
     }
-    return !!(ReactMod && jsxHooked);
+    if (ReactMod && jsxHooked) {
+      disconnectPerfObserver();
+      return true;
+    }
+    return false;
   }
 
   function findDropdownItemSync() {
@@ -724,6 +755,7 @@
   }
 
   async function findModalApisAsync() {
+    if (disposed) return false;
     if (ConfirmModalComp && ShowModalFn) return true;
 
     const req = captureWebpackRequire();
@@ -751,13 +783,17 @@
       return aDlg - bDlg;
     });
     for (const url of urls) {
+      if (disposed) return false;
       if (ConfirmModalComp && ShowModalFn) return true;
+      if ((failedEsmCounts.get(url) || 0) >= 2) continue;
       let mod;
       try {
         mod = await import(url);
       } catch (_) {
+        failedEsmCounts.set(url, (failedEsmCounts.get(url) || 0) + 1);
         continue;
       }
+      if (disposed) return false;
       if (!mod || typeof mod !== "object") continue;
       if (inspectExportsForModalApis(mod)) return true;
       if (mod.default && inspectExportsForModalApis(mod.default)) return true;
@@ -850,7 +886,10 @@
 
     ReactMod.useEffect(function () {
       const onStatus = function (status, msg) {
-        if (status === "installing" || status === "started") {
+        if (status === "updating") {
+          updatingRef.current = true;
+          setPhase("updating");
+        } else if (status === "installing" || status === "started") {
           updatingRef.current = true;
           setPhase("installing");
         } else if (status === "complete") {
@@ -875,11 +914,12 @@
 
     ReactMod.useEffect(function () {
       if (phase !== "updating" && phase !== "installing") return;
+      const timeoutMs = phase === "installing" ? 120000 : 90000;
       const timer = setTimeout(function () {
         updatingRef.current = false;
         setErrorMsg("Update timed out. Try again or run install.sh from Konsole.");
         setPhase("error");
-      }, 90000);
+      }, timeoutMs);
       return function () {
         clearTimeout(timer);
       };
@@ -933,6 +973,7 @@
       strOKButtonText: "Update & Restart",
       strCancelButtonText: "Later",
       onOK: function () {
+        if (updatingRef.current) return;
         updatingRef.current = true;
         setPhase("updating");
         try {
@@ -957,11 +998,22 @@
     window.__frameRechargeablesModalOpen = true;
     window.__frameRechargeablesModalMounted = false;
     const ownerWindow = getModalOwnerWindow(ev);
-    let mountGuard = null;
+    const clearModalGuard = function () {
+      if (activeModalMountGuard !== null) {
+        clearTimeout(activeModalMountGuard);
+        activeModalMountGuard = null;
+      }
+    };
+    const resetModalFlagsIfCurrent = function () {
+      if (window.__frameRechargeablesScriptId === SCRIPT_ID) {
+        window.__frameRechargeablesModalOpen = false;
+        window.__frameRechargeablesModalMounted = false;
+      }
+    };
     findModalApisAsync()
       .then(function (ok) {
         if (disposed || !ok || !ConfirmModalComp || !ShowModalFn) {
-          window.__frameRechargeablesModalOpen = false;
+          resetModalFlagsIfCurrent();
           if (!disposed) {
             console.warn(LOG, "Native ConfirmModal/showModal not found");
           }
@@ -970,10 +1022,11 @@
         const modalEl = ReactMod.createElement(UpdateConfirmModal, {
           info: info,
         });
-        mountGuard = setTimeout(function () {
-          mountGuard = null;
-          if (!window.__frameRechargeablesModalMounted) {
-            window.__frameRechargeablesModalOpen = false;
+        clearModalGuard();
+        activeModalMountGuard = setTimeout(function () {
+          activeModalMountGuard = null;
+          if (!disposed && !window.__frameRechargeablesModalMounted) {
+            resetModalFlagsIfCurrent();
           }
         }, 2000);
         return Promise.resolve(
@@ -981,23 +1034,15 @@
             strTitle: "Update frame-rechargeables?",
             bNeverPopOut: true,
             fnOnClose: function () {
-              if (mountGuard !== null) {
-                clearTimeout(mountGuard);
-                mountGuard = null;
-              }
-              window.__frameRechargeablesModalOpen = false;
-              window.__frameRechargeablesModalMounted = false;
+              clearModalGuard();
+              resetModalFlagsIfCurrent();
             },
           })
         );
       })
       .catch(function (err) {
-        if (mountGuard !== null) {
-          clearTimeout(mountGuard);
-          mountGuard = null;
-        }
-        window.__frameRechargeablesModalOpen = false;
-        window.__frameRechargeablesModalMounted = false;
+        clearModalGuard();
+        resetModalFlagsIfCurrent();
         console.error(LOG, "Failed to open update modal:", err);
       });
   }
@@ -1075,17 +1120,17 @@
 
   function makeWrappedSystemUpdateNotif(OrigSystemUpdateNotif) {
     return function FrameRechargeablesSystemUpdateWrapper(props) {
-      const origResult = OrigSystemUpdateNotif(props);
       const group = props && props.group;
       const notif = group && group.notifications && group.notifications[0];
       const custom = notif && notif.__frameRechargeablesUpdate;
       if (!custom) {
-        return origResult;
-      }
-      if (!origResult || !ReactMod || typeof ReactMod.cloneElement !== "function") {
-        return null;
+        return OrigSystemUpdateNotif(props);
       }
       try {
+        const origResult = OrigSystemUpdateNotif(props);
+        if (!origResult || !ReactMod || typeof ReactMod.cloneElement !== "function") {
+          return null;
+        }
         const p = origResult.props || {};
         const onActivate = function (ev) {
           openUpdateModal(custom, ev);
@@ -1201,6 +1246,11 @@
       };
       store.ProcessNotification(targetInfo, notif, 0);
       activeUpdateNotifTag = info.latestTag;
+      try {
+        if (typeof window.__frameRechargeablesNotifDispatched === "function") {
+          window.__frameRechargeablesNotifDispatched(info.latestTag);
+        }
+      } catch (_) {}
       console.log(LOG, "Dispatched native update notification for", info.latestTag);
     } catch (err) {
       console.error(LOG, "Failed to dispatch update notification:", err);

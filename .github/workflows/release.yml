@@ -25,43 +25,27 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          if echo "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+          if echo "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             sed -i -E "0,/^version = \".*\"/s//version = \"${VER}\"/" ui/Cargo.toml
             sed -i -E "/^name = \"frame-rechargeables-ui\"$/{n;s/^version = \".*\"/version = \"${VER}\"/;}" ui/Cargo.lock
             echo "Synced ui/Cargo.toml and ui/Cargo.lock to ${VER}"
           fi
 
-      - name: Add musl target and run tests in parallel
+      - name: Add musl target and run tests
         run: |
           uname -m
           gcc --version | head -n 1
-
-          rustup target add aarch64-unknown-linux-musl > /tmp/rustup.log 2>&1 &
-          pid_rustup=$!
-
-          make test > /tmp/test.log 2>&1 &
-          pid_test=$!
-
-          rc=0
-          wait "$pid_rustup" || { echo "::error::rustup target add failed"; rc=1; }
-          wait "$pid_test" || { echo "::error::make test failed"; rc=1; }
-
-          echo "::group::rustup output"
-          cat /tmp/rustup.log
-          echo "::endgroup::"
-          echo "::group::make test output"
-          cat /tmp/test.log
-          echo "::endgroup::"
-          exit "$rc"
+          rustup target add aarch64-unknown-linux-musl
+          make test
 
       - name: Build optimized aarch64 artifacts
         run: |
           make -j2 aarch64
           file dist/libframe_rechargeables.so dist/frame-rechargeables-ui
           readelf -Ws dist/libframe_rechargeables.so || true
-          if readelf -Ws dist/libframe_rechargeables.so | grep -qE '@GLIBC_2\.(3[5-9]|[4-9][0-9])'; then
+          if readelf -Ws dist/libframe_rechargeables.so | grep -qE '@GLIBC_2\.(3[5-9]|[4-9][0-9])|@GLIBC_[3-9]'; then
             echo "::error::libframe_rechargeables.so requires GLIBC > 2.34!"
-            readelf -Ws dist/libframe_rechargeables.so | grep -E '@GLIBC_2\.(3[5-9]|[4-9][0-9])'
+            readelf -Ws dist/libframe_rechargeables.so | grep -E '@GLIBC_2\.(3[5-9]|[4-9][0-9])|@GLIBC_[3-9]'
             exit 1
           fi
           readelf -d dist/libframe_rechargeables.so | grep NEEDED
@@ -136,7 +120,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          if ! echo "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?$'; then
+          if ! echo "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             exit 0
           fi
           git fetch origin main
@@ -147,8 +131,8 @@ jobs:
           git checkout -f -B main origin/main
           CUR_VER="$(sed -n -E 's/^version = "([^"]+)"/\1/p' ui/Cargo.toml | head -n 1)"
           if [ -n "$CUR_VER" ] && [ "$CUR_VER" != "$VER" ]; then
-            CUR_SORT="$(printf '%s' "$CUR_VER" | tr '-' '~')"
-            VER_SORT="$(printf '%s' "$VER" | tr '-' '~')"
+            CUR_SORT="$(printf '%s' "$CUR_VER" | sed 's/-/~/' )"
+            VER_SORT="$(printf '%s' "$VER" | sed 's/-/~/' )"
             HIGHEST="$(printf '%s\n%s\n' "$CUR_SORT" "$VER_SORT" | sort -V | tail -n 1)"
             if [ "$HIGHEST" != "$VER_SORT" ]; then
               echo "main is already at newer version ${CUR_VER} (> ${VER}); skipping downgrade"

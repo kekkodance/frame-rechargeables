@@ -278,6 +278,31 @@ static void test_openvr_lifecycle(void) {
     assert(query_container_kind(&g_mock_props, 404) == DEV_UNKNOWN);
     g_mock_read_fail_untouched = false;
 
+    /* Reusing container 101 for a non-Frame device must clear DEV_FRAME_CTRL and cached battery */
+    g_chemistry = CHEM_NIMH;
+    g_mock_read_ctrl_type = "knuckles";
+    const char other_ctrl[] = "knuckles";
+    float raw_reused = 0.375f;
+    PropertyWrite_t reuse_batch[2];
+    memset(reuse_batch, 0, sizeof(reuse_batch));
+    reuse_batch[0].prop = Prop_ControllerType_String;
+    reuse_batch[0].writeType = PropertyWrite_Set;
+    reuse_batch[0].pvBuffer = (void *)other_ctrl;
+    reuse_batch[0].unBufferSize = (uint32_t)sizeof(other_ctrl);
+    reuse_batch[0].unTag = k_unStringPropertyTag;
+    reuse_batch[1].prop = Prop_DeviceBatteryPercentage_Float;
+    reuse_batch[1].writeType = PropertyWrite_Set;
+    reuse_batch[1].pvBuffer = &raw_reused;
+    reuse_batch[1].unBufferSize = sizeof(float);
+    reuse_batch[1].unTag = k_unFloatPropertyTag;
+    assert(g_driver_cached_props->vtable->WritePropertyBatch(g_driver_cached_props, 101, reuse_batch, 2) == 0);
+    assert(fabsf(g_mock_last_written - 0.375f) < 1e-6f);
+    g_mock_read_ctrl_type = NULL;
+
+    /* Restore container 101 as Frame controller for eviction test */
+    assert(g_driver_cached_props->vtable->WritePropertyBatch(g_driver_cached_props, 101, batch, 2) == 0);
+    assert(fabsf(g_mock_last_written - 0.50f) < 1e-6f);
+
     /* Fill container table past MAX_CONTAINERS and verify DEV_FRAME_CTRL entries survive */
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < MAX_CONTAINERS + 10; i++) {

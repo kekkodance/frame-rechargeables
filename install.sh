@@ -53,8 +53,36 @@ if [ "$(id -u)" -eq 0 ]; then
     die "Do not run as root or with sudo; run as your regular user."
 fi
 
+case "$REPO" in
+    */*)
+        case "$REPO" in
+            */*/*|*..*|*[!A-Za-z0-9._/-]*|/*|*/|./*|*/.)
+                die "Invalid FRAME_RECHARGEABLES_REPO: '${REPO}' (expected owner/repo)."
+                ;;
+        esac
+        ;;
+    *)
+        die "Invalid FRAME_RECHARGEABLES_REPO: '${REPO}' (expected owner/repo)."
+        ;;
+esac
+if [ "$VERSION" != "latest" ]; then
+    case "$VERSION" in
+        v*[!A-Za-z0-9._-]*|*..*|v)
+            die "Invalid FRAME_RECHARGEABLES_VERSION: '${VERSION}'."
+            ;;
+        v*) ;;
+        *)
+            die "Invalid FRAME_RECHARGEABLES_VERSION: '${VERSION}'."
+            ;;
+    esac
+fi
+
 wait_for_steamvr_health_window() {
-    tracker="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/steamvr-short-session-tracker"
+    uid_runtime="/run/user/$(id -u)"
+    tracker="${uid_runtime}/steamvr-short-session-tracker"
+    if [ ! -f "$tracker" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        tracker="${XDG_RUNTIME_DIR}/steamvr-short-session-tracker"
+    fi
     if [ -f "$tracker" ]; then
         now="$(date +%s 2>/dev/null || printf '0')"
         mtime="$(date +%s -r "$tracker" 2>/dev/null || printf '0')"
@@ -109,7 +137,7 @@ download_file() {
     url="$1"
     dst="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 15 --max-time 60 "$url" -o "$dst"
+        curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 "$url" -o "$dst"
     elif command -v wget >/dev/null 2>&1; then
         wget -q --timeout=15 --tries=2 -O "$dst" "$url"
     else
@@ -121,14 +149,26 @@ resolve_latest_version() {
     latest_url="https://github.com/${REPO}/releases/latest"
     resolved=""
     if command -v curl >/dev/null 2>&1; then
-        eff="$(curl -fsSLI --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
-        case "$eff" in
-            */releases/tag/*) resolved="${eff##*/}" ;;
+        eff="$(curl -fsSLI --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
+        eff_lc="$(printf '%s' "$eff" | tr '[:upper:]' '[:lower:]')"
+        prefix_lc="$(printf 'https://github.com/%s/releases/tag/' "$REPO" | tr '[:upper:]' '[:lower:]')"
+        case "$eff_lc" in
+            "${prefix_lc}"*)
+                cand="${eff##*/}"
+                case "$cand" in
+                    *[!A-Za-z0-9._-]*|*..*|v) ;;
+                    v*) resolved="$cand" ;;
+                esac
+                ;;
         esac
     elif command -v wget >/dev/null 2>&1; then
-        resolved="$(wget --spider --timeout=15 --tries=2 -S "$latest_url" 2>&1 \
+        cand="$(wget --spider --timeout=15 --tries=2 -S "$latest_url" 2>&1 \
             | sed -n 's/^[[:space:]]*[Ll]ocation:.*\/releases\/tag\/\([^[:space:]]*\).*/\1/p' \
             | tr -d '\r' | head -n 1 || true)"
+        case "$cand" in
+            *[!A-Za-z0-9._-]*|*..*|v) ;;
+            v*) resolved="$cand" ;;
+        esac
     fi
     if [ -n "$resolved" ]; then
         printf '%s' "$resolved"
@@ -160,9 +200,11 @@ atomic_install() {
     src="$1"
     dst="$2"
     tmp="${dst}.tmp.$$"
-    cp -f "$src" "$tmp"
-    chmod 755 "$tmp"
-    mv -f "$tmp" "$dst"
+    if cp -f "$src" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dst"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
 }
 
 # 1. Obtain libframe_rechargeables.so
@@ -221,6 +263,7 @@ else
         DOWNLOADED_UNINSTALL=1
     else
         rm -f "${TMP_DIR}/uninstall.sh"
+        warn "Could not download uninstall.sh; offline uninstaller was not updated."
     fi
 fi
 
@@ -232,15 +275,15 @@ if [ "$DOWNLOADED_SO" = "1" ] || [ "$DOWNLOADED_UI" = "1" ] || [ "$DOWNLOADED_UN
             || die "Failed to download SHA256SUMS.txt for verification."
         : > "${TMP_DIR}/verify.sha256"
         if [ "$DOWNLOADED_SO" = "1" ]; then
-            grep -E '[[:space:]]libframe_rechargeables\.so$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
+            grep -E '^[0-9a-fA-F]{64}[[:space:]]+\*?libframe_rechargeables\.so$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
                 || die "Missing libframe_rechargeables.so entry in SHA256SUMS.txt."
         fi
         if [ "$DOWNLOADED_UI" = "1" ]; then
-            grep -E '[[:space:]]frame-rechargeables-ui$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
+            grep -E '^[0-9a-fA-F]{64}[[:space:]]+\*?frame-rechargeables-ui$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
                 || die "Missing frame-rechargeables-ui entry in SHA256SUMS.txt."
         fi
         if [ "$DOWNLOADED_UNINSTALL" = "1" ]; then
-            grep -E '[[:space:]]uninstall\.sh$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
+            grep -E '^[0-9a-fA-F]{64}[[:space:]]+\*?uninstall\.sh$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
                 || die "Missing uninstall.sh entry in SHA256SUMS.txt."
         fi
         if [ -s "${TMP_DIR}/verify.sha256" ]; then
@@ -282,6 +325,7 @@ RAW_ENV="$(systemctl_user show -p Environment --value steamvr.service 2>/dev/nul
 if [ -n "$RAW_ENV" ]; then
     PRELOAD_VAL="$(printf '%s\n' "$RAW_ENV" | sed -n \
         -e 's/.*"\(LD_PRELOAD=[^"]*\)".*/\1/p' \
+        -e 't' \
         -e 's/^\(.*[[:space:]]\)\{0,1\}\(LD_PRELOAD=[^[:space:]"]*\).*/\2/p' \
         | head -n 1)"
     PRELOAD_VAL="${PRELOAD_VAL#LD_PRELOAD=}"
@@ -303,15 +347,17 @@ if [ -n "$RAW_ENV" ]; then
     fi
 fi
 NEW_LD_PRELOAD="${OUR_SO}${EXISTING_PRELOAD:+:${EXISTING_PRELOAD}}"
+ESCAPED_LD_PRELOAD="$(printf '%s' "$NEW_LD_PRELOAD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g')"
 
 cat > "${STEAMVR_DROPIN}.tmp.$$" <<EOF
 [Service]
-Environment="LD_PRELOAD=${NEW_LD_PRELOAD}"
+Environment="LD_PRELOAD=${ESCAPED_LD_PRELOAD}"
 EOF
 mv -f "${STEAMVR_DROPIN}.tmp.$$" "$STEAMVR_DROPIN"
 
 # 6. Install standalone Rust UI injector user service
-cat > "${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service" <<EOF
+UI_SERVICE_FILE="${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service"
+cat > "${UI_SERVICE_FILE}.tmp.$$" <<EOF
 [Unit]
 Description=Steam Frame Ni-MH Battery Chemistry System Settings UI
 PartOf=graphical-session.target
@@ -326,6 +372,7 @@ RestartSec=3
 [Install]
 WantedBy=graphical-session.target
 EOF
+mv -f "${UI_SERVICE_FILE}.tmp.$$" "$UI_SERVICE_FILE"
 
 # 7. Reload systemd and enable/restart services
 systemctl_user daemon-reload
@@ -336,7 +383,11 @@ printf '\n'
 ok "Installed frame-rechargeables ${VERSION} successfully!"
 log "Current chemistry: ${C_BOLD}$(cat "${CONFIG_DIR}/chemistry")${C_RESET}"
 log "In the headset, open: ${C_BOLD}Settings -> Controller -> Steam Frame Controllers (Details)${C_RESET}"
-log "To uninstall completely: ${C_DIM}${INSTALL_DIR}/uninstall.sh${C_RESET}"
+if [ -x "${INSTALL_DIR}/uninstall.sh" ]; then
+    log "To uninstall completely: ${C_DIM}${INSTALL_DIR}/uninstall.sh${C_RESET}"
+else
+    log "To uninstall completely: ${C_DIM}curl -fsSL https://raw.githubusercontent.com/${REPO}/main/uninstall.sh | sh${C_RESET}"
+fi
 
 if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
     printf '\n'

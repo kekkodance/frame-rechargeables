@@ -46,7 +46,7 @@ test:
 	sh -n uninstall.sh
 	if command -v node >/dev/null 2>&1; then node --check ui/inject.js; fi
 	tmp_dir="$$(mktemp -d)" && trap 'rm -rf "$$tmp_dir"' EXIT && \
-		$(CC) $(CFLAGS) -o "$$tmp_dir/libframe_rechargeables.so" driver/frame_rechargeables.c $(LDFLAGS) && \
+		$(CC) $(if $(filter aarch64,$(HOST_ARCH)),$(AARCH64_CFLAGS),$(CFLAGS)) -o "$$tmp_dir/libframe_rechargeables.so" driver/frame_rechargeables.c $(LDFLAGS) && \
 		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/test_driver" driver/test_driver.c -lpthread -ldl -lm && \
 		"$$tmp_dir/test_driver" && \
 		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nvoid *lookup_malloc(void){return dlsym(RTLD_NEXT,"malloc");}\n' > "$$tmp_dir/plugin.c" && \
@@ -64,7 +64,20 @@ test:
 		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libhook_b.so" "$$tmp_dir/hook_b.c" -ldl && \
 		printf '#define _GNU_SOURCE\n#include <assert.h>\n#include <dlfcn.h>\nint target_fn(void);\nint main(void){assert(target_fn()==111);int (*tf)(void)=(int (*)(void))dlsym(RTLD_DEFAULT,"term_fn");assert(tf && tf()==11);return 0;}\n' > "$$tmp_dir/chain_test.c" && \
 		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/chain_test" "$$tmp_dir/chain_test.c" -L"$$tmp_dir" -lbase -Wl,-rpath,"$$tmp_dir" -ldl && \
-		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so:$$tmp_dir/libhook_a.so:$$tmp_dir/libhook_b.so" "$$tmp_dir/chain_test"
+		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so:$$tmp_dir/libhook_a.so:$$tmp_dir/libhook_b.so" "$$tmp_dir/chain_test" && \
+		LD_PRELOAD="$$tmp_dir/libhook_a.so:$$tmp_dir/libframe_rechargeables.so:$$tmp_dir/libhook_b.so" "$$tmp_dir/chain_test" && \
+		LD_PRELOAD="$$tmp_dir/libhook_a.so:$$tmp_dir/libhook_b.so:$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/chain_test" && \
+		printf 'int local_dep_fn(void){return 42;}\n' > "$$tmp_dir/local_dep.c" && \
+		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/liblocal_dep.so" "$$tmp_dir/local_dep.c" && \
+		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nint call_dep_next(void){int (*fn)(void)=(int (*)(void))dlsym(RTLD_NEXT,"local_dep_fn");return fn?fn():-1;}\n' > "$$tmp_dir/local_caller.c" && \
+		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/liblocal_caller.so" "$$tmp_dir/local_caller.c" -L"$$tmp_dir" -Wl,--no-as-needed -llocal_dep -Wl,--as-needed -Wl,-rpath,"$$tmp_dir" -ldl && \
+		printf '#include <assert.h>\n#include <dlfcn.h>\nint main(int c,char **v){assert(c==2);void *h=dlopen(v[1],RTLD_LAZY|RTLD_LOCAL);assert(h);int (*fn)(void)=(int (*)(void))dlsym(h,"call_dep_next");assert(fn && fn()==42);dlclose(h);return 0;}\n' > "$$tmp_dir/local_dep_test.c" && \
+		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/local_dep_test" "$$tmp_dir/local_dep_test.c" -ldl && \
+		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/local_dep_test" "$$tmp_dir/liblocal_caller.so" && \
+		printf '#include <assert.h>\n#include <stdlib.h>\n#include <string.h>\nint main(int c,char **v){const char *p=getenv("LD_PRELOAD");if(c==2&&strcmp(v[1],"empty")==0){assert(p==NULL);}else{assert(p!=NULL && strstr(p,"libframe_rechargeables.so")==NULL && strstr(p,"libbase.so")!=NULL);}return 0;}\n' > "$$tmp_dir/vrserver_strip.c" && \
+		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/vrserver" "$$tmp_dir/vrserver_strip.c" && \
+		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/vrserver" empty && \
+		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so:$$tmp_dir/libbase.so" "$$tmp_dir/vrserver" keep
 	cd ui && cargo clippy --all-targets -- -D warnings
 	cd ui && cargo test
 
