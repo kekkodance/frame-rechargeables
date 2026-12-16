@@ -175,9 +175,9 @@ elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/libframe_rechargeables.so" ]; t
     cp -f "${SCRIPT_DIR}/libframe_rechargeables.so" "${TMP_DIR}/libframe_rechargeables.so"
 elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/driver/frame_rechargeables.c" ] && command -v gcc >/dev/null 2>&1; then
     log "Compiling libframe_rechargeables.so locally with gcc..."
-    CPU_FLAG="-march=armv9-a"
-    if gcc -mcpu=cortex-a720 -x c -c /dev/null -o /dev/null 2>/dev/null; then
-        CPU_FLAG="-mcpu=cortex-a720"
+    CPU_FLAG="-march=armv8.2-a"
+    if gcc -mcpu=cortex-a720+nosve -x c -c /dev/null -o /dev/null 2>/dev/null; then
+        CPU_FLAG="-mcpu=cortex-a720+nosve"
     fi
     gcc -Os -flto "$CPU_FLAG" -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
         -ffunction-sections -fdata-sections \
@@ -303,10 +303,11 @@ if [ -n "$RAW_ENV" ]; then
 fi
 NEW_LD_PRELOAD="${OUR_SO}${EXISTING_PRELOAD:+:${EXISTING_PRELOAD}}"
 
-cat > "$STEAMVR_DROPIN" <<EOF
+cat > "${STEAMVR_DROPIN}.tmp.$$" <<EOF
 [Service]
 Environment="LD_PRELOAD=${NEW_LD_PRELOAD}"
 EOF
+mv -f "${STEAMVR_DROPIN}.tmp.$$" "$STEAMVR_DROPIN"
 
 # 6. Install standalone Rust UI injector user service
 cat > "${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service" <<EOF
@@ -351,6 +352,7 @@ if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
         trap 'printf "\n"; log "Skipped SteamVR restart. Reboot or restart SteamVR later to apply."; cleanup; exit 0' INT
         printf '%sPress Enter to restart SteamVR now (or Ctrl+C to do it later)...%s ' "${C_YELLOW}${C_BOLD}" "$C_RESET"
         if read -r _ </dev/tty; then
+            trap - INT
             wait_for_steamvr_health_window
             log "Restarting steamvr.service..."
             systemctl_user restart steamvr.service || true

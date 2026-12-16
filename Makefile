@@ -9,7 +9,7 @@ endif
 COMMON_CFLAGS := -Os -flto -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
 	-ffunction-sections -fdata-sections
 CFLAGS ?= $(COMMON_CFLAGS)
-AARCH64_CPU_FLAG := $(shell $(AARCH64_CC) -mcpu=cortex-a720 -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mcpu=cortex-a720 || echo -march=armv9-a)
+AARCH64_CPU_FLAG := $(shell $(AARCH64_CC) -mcpu=cortex-a720+nosve -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mcpu=cortex-a720+nosve || echo -march=armv8.2-a)
 AARCH64_CFLAGS := $(COMMON_CFLAGS) $(AARCH64_CPU_FLAG)
 LDFLAGS ?= -shared -Wl,--as-needed -Wl,--gc-sections -Wl,-O1 -Wl,-z,max-page-size=4096 -Wl,--strip-all -lpthread -ldl -lm
 
@@ -37,7 +37,7 @@ aarch64-ui: | dist
 	cp ui/target/aarch64-unknown-linux-musl/release/frame-rechargeables-ui dist/frame-rechargeables-ui
 
 aarch64-zig: | dist
-	zig cc -target aarch64-linux-gnu.2.17 $(COMMON_CFLAGS) -mcpu=cortex-a720 -o dist/libframe_rechargeables.so driver/frame_rechargeables.c $(LDFLAGS)
+	zig cc -target aarch64-linux-gnu.2.17 $(COMMON_CFLAGS) -march=armv8.2-a -o dist/libframe_rechargeables.so driver/frame_rechargeables.c $(LDFLAGS)
 	cd ui && cargo build --release --target aarch64-unknown-linux-musl
 	cp ui/target/aarch64-unknown-linux-musl/release/frame-rechargeables-ui dist/frame-rechargeables-ui
 
@@ -51,17 +51,19 @@ test:
 		"$$tmp_dir/test_driver" && \
 		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nvoid *lookup_malloc(void){return dlsym(RTLD_NEXT,"malloc");}\n' > "$$tmp_dir/plugin.c" && \
 		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libplugin.so" "$$tmp_dir/plugin.c" -ldl && \
-		printf '#include <assert.h>\n#include <dlfcn.h>\n#include <stdlib.h>\nint main(int c,char **v){assert(c==2);void *h=dlopen(v[1],RTLD_LAZY|RTLD_LOCAL);assert(h);void *(*fn)(void)=(void *(*)(void))dlsym(h,"lookup_malloc");assert(fn);void *(*m)(size_t)=(void *(*)(size_t))fn();assert(m);void *p=m(16);assert(p);free(p);dlclose(h);return 0;}\n' > "$$tmp_dir/rtld_test.c" && \
+		printf '#include <stddef.h>\nvoid *malloc(size_t n){(void)n;return (void *)0x1;}\n' > "$$tmp_dir/local_shadow.c" && \
+		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/liblocal_shadow.so" "$$tmp_dir/local_shadow.c" && \
+		printf '#include <assert.h>\n#include <dlfcn.h>\n#include <stdlib.h>\nint main(int c,char **v){assert(c==3);void *h=dlopen(v[1],RTLD_LAZY|RTLD_LOCAL);assert(h);void *s=dlopen(v[2],RTLD_LAZY|RTLD_LOCAL);assert(s);void *(*fn)(void)=(void *(*)(void))dlsym(h,"lookup_malloc");assert(fn);void *(*m)(size_t)=(void *(*)(size_t))fn();assert(m);void *p=m(16);assert(p && p!=(void *)0x1);free(p);dlclose(s);dlclose(h);return 0;}\n' > "$$tmp_dir/rtld_test.c" && \
 		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/rtld_test" "$$tmp_dir/rtld_test.c" -ldl && \
-		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/rtld_test" "$$tmp_dir/libplugin.so" && \
+		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/rtld_test" "$$tmp_dir/libplugin.so" "$$tmp_dir/liblocal_shadow.so" && \
 		printf 'int target_fn(void){return 100;}\n' > "$$tmp_dir/base.c" && \
 		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libbase.so" "$$tmp_dir/base.c" && \
-		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nint target_fn(void){int (*next)(void)=(int (*)(void))dlsym(RTLD_NEXT,"target_fn");return next?next()+10:-1;}\n' > "$$tmp_dir/hook_a.c" && \
+		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nint target_fn(void){int (*next)(void)=(int (*)(void))dlsym(RTLD_NEXT,"target_fn");return next?next()+10:-1;}\nint term_fn(void){int (*next)(void)=(int (*)(void))dlsym(RTLD_NEXT,"term_fn");return next?next()+10:10;}\n' > "$$tmp_dir/hook_a.c" && \
 		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libhook_a.so" "$$tmp_dir/hook_a.c" -ldl && \
-		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nint target_fn(void){int (*next)(void)=(int (*)(void))dlsym(RTLD_NEXT,"target_fn");return next?next()+1:-2;}\n' > "$$tmp_dir/hook_b.c" && \
+		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nint target_fn(void){int (*next)(void)=(int (*)(void))dlsym(RTLD_NEXT,"target_fn");return next?next()+1:-2;}\nint term_fn(void){int (*next)(void)=(int (*)(void))dlsym(RTLD_NEXT,"term_fn");return next?next()+1:1;}\n' > "$$tmp_dir/hook_b.c" && \
 		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libhook_b.so" "$$tmp_dir/hook_b.c" -ldl && \
-		printf '#include <assert.h>\nint target_fn(void);\nint main(void){assert(target_fn()==111);return 0;}\n' > "$$tmp_dir/chain_test.c" && \
-		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/chain_test" "$$tmp_dir/chain_test.c" -L"$$tmp_dir" -lbase -Wl,-rpath,"$$tmp_dir" && \
+		printf '#define _GNU_SOURCE\n#include <assert.h>\n#include <dlfcn.h>\nint target_fn(void);\nint main(void){assert(target_fn()==111);int (*tf)(void)=(int (*)(void))dlsym(RTLD_DEFAULT,"term_fn");assert(tf && tf()==11);return 0;}\n' > "$$tmp_dir/chain_test.c" && \
+		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/chain_test" "$$tmp_dir/chain_test.c" -L"$$tmp_dir" -lbase -Wl,-rpath,"$$tmp_dir" -ldl && \
 		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so:$$tmp_dir/libhook_a.so:$$tmp_dir/libhook_b.so" "$$tmp_dir/chain_test"
 	cd ui && cargo clippy --all-targets -- -D warnings
 	cd ui && cargo test

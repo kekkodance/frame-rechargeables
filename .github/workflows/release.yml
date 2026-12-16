@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-build
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-26.04-arm
@@ -55,6 +59,11 @@ jobs:
           make -j2 aarch64
           file dist/libframe_rechargeables.so dist/frame-rechargeables-ui
           readelf -Ws dist/libframe_rechargeables.so || true
+          if readelf -Ws dist/libframe_rechargeables.so | grep -qE '@GLIBC_2\.(3[5-9]|[4-9][0-9])'; then
+            echo "::error::libframe_rechargeables.so requires GLIBC > 2.34!"
+            readelf -Ws dist/libframe_rechargeables.so | grep -E '@GLIBC_2\.(3[5-9]|[4-9][0-9])'
+            exit 1
+          fi
           readelf -d dist/libframe_rechargeables.so | grep NEEDED
           (cd dist && sha256sum libframe_rechargeables.so frame-rechargeables-ui > SHA256SUMS.txt)
           sha256sum install.sh uninstall.sh >> dist/SHA256SUMS.txt
@@ -69,6 +78,8 @@ jobs:
             dist/libframe_rechargeables.so
             dist/frame-rechargeables-ui
             dist/SHA256SUMS.txt
+            install.sh
+            uninstall.sh
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -112,6 +123,8 @@ jobs:
             dist/SHA256SUMS.txt
             install.sh
             uninstall.sh
+            install.sh
+            uninstall.sh
             --title "${GITHUB_REF_NAME}"
             --notes-file /tmp/release-notes.md
           )
@@ -134,6 +147,14 @@ jobs:
             exit 0
           fi
           git checkout -f -B main origin/main
+          CUR_VER="$(sed -n -E 's/^version = "([^"]+)"/\1/p' ui/Cargo.toml | head -n 1)"
+          if [ -n "$CUR_VER" ] && [ "$CUR_VER" != "$VER" ]; then
+            HIGHEST="$(printf '%s\n%s\n' "$CUR_VER" "$VER" | sort -V | tail -n 1)"
+            if [ "$HIGHEST" != "$VER" ]; then
+              echo "main is already at newer version ${CUR_VER} (> ${VER}); skipping downgrade"
+              exit 0
+            fi
+          fi
           sed -i -E "0,/^version = \".*\"/s//version = \"${VER}\"/" ui/Cargo.toml
           sed -i -E "/^name = \"frame-rechargeables-ui\"$/{n;s/^version = \".*\"/version = \"${VER}\"/;}" ui/Cargo.lock
           if git diff --quiet ui/Cargo.toml ui/Cargo.lock; then

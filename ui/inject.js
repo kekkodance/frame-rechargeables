@@ -761,6 +761,41 @@
       if (!mod || typeof mod !== "object") continue;
       if (inspectExportsForModalApis(mod)) return true;
       if (mod.default && inspectExportsForModalApis(mod.default)) return true;
+
+      let keys;
+      try {
+        keys = Object.keys(mod);
+      } catch (_) {
+        continue;
+      }
+      for (const k of keys) {
+        if (ConfirmModalComp && ShowModalFn) return true;
+        let exp;
+        try {
+          exp = mod[k];
+        } catch (_) {
+          continue;
+        }
+        if (typeof exp === "function") {
+          let src = "";
+          try {
+            src = Function.prototype.toString.call(exp);
+          } catch (_) {
+            continue;
+          }
+          if (src.includes("={exports:{}}).exports,")) {
+            let cjs;
+            try {
+              cjs = exp();
+            } catch (_) {
+              continue;
+            }
+            if (inspectExportsForModalApis(cjs)) return true;
+          }
+        } else if (exp && typeof exp === "object") {
+          if (inspectExportsForModalApis(exp)) return true;
+        }
+      }
     }
     return !!(ConfirmModalComp && ShowModalFn);
   }
@@ -851,7 +886,9 @@
     }, [phase]);
 
     ReactMod.useEffect(function () {
+      window.__frameRechargeablesModalMounted = true;
       return function () {
+        window.__frameRechargeablesModalMounted = false;
         window.__frameRechargeablesModalOpen = false;
       };
     }, []);
@@ -918,6 +955,7 @@
   function openUpdateModal(info, ev) {
     if (disposed || window.__frameRechargeablesModalOpen || !ReactMod) return;
     window.__frameRechargeablesModalOpen = true;
+    window.__frameRechargeablesModalMounted = false;
     const ownerWindow = getModalOwnerWindow(ev);
     findModalApisAsync()
       .then(function (ok) {
@@ -931,18 +969,26 @@
         const modalEl = ReactMod.createElement(UpdateConfirmModal, {
           info: info,
         });
+        const mountGuard = setTimeout(function () {
+          if (!window.__frameRechargeablesModalMounted) {
+            window.__frameRechargeablesModalOpen = false;
+          }
+        }, 2000);
         return Promise.resolve(
           ShowModalFn(modalEl, ownerWindow, {
             strTitle: "Update frame-rechargeables?",
             bNeverPopOut: true,
             fnOnClose: function () {
+              clearTimeout(mountGuard);
               window.__frameRechargeablesModalOpen = false;
+              window.__frameRechargeablesModalMounted = false;
             },
           })
         );
       })
       .catch(function (err) {
         window.__frameRechargeablesModalOpen = false;
+        window.__frameRechargeablesModalMounted = false;
         console.error(LOG, "Failed to open update modal:", err);
       });
   }

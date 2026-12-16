@@ -1509,7 +1509,7 @@ fn run_verified_update(tag: &str, tx: &mpsc::Sender<(String, String)>) -> Result
         "--setenv=NO_COLOR=1",
         "/bin/sh",
         "-c",
-        "trap 'rm -rf \"$1\"' EXIT; /bin/sh \"$2\"",
+        "trap 'rm -rf \"$1\"' EXIT HUP INT TERM; /bin/sh \"$2\"",
         "_",
     ])
     .arg(&tmp_dir)
@@ -1637,12 +1637,12 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
                 let already_notified = !upd.force_notify
                     && read_notified_version().as_deref() == Some(upd.tag.as_str());
                 if !already_sent && !already_notified {
+                    push_update_notification(&mut ws, &mut next_id, &upd)?;
                     if !upd.force_notify {
                         if let Err(e) = write_notified_version(&upd.tag) {
                             log(&format!("Failed to record notified_version: {}", e));
                         }
                     }
-                    push_update_notification(&mut ws, &mut next_id, &upd)?;
                     log(&format!("Sent native update notification for {}", upd.tag));
                     sent_update_tag = Some(upd.tag);
                 } else if !already_sent {
