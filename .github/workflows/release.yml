@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v7
 
@@ -25,10 +25,10 @@ jobs:
             echo "Synced ui/Cargo.toml and ui/Cargo.lock to ${VER}"
           fi
 
-      - name: Install cross-toolchains and run tests in parallel
+      - name: Add musl target and run tests in parallel
         run: |
-          (sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross) > /tmp/apt.log 2>&1 &
-          pid_apt=$!
+          uname -m
+          gcc --version | head -n 1
 
           rustup target add aarch64-unknown-linux-musl > /tmp/rustup.log 2>&1 &
           pid_rustup=$!
@@ -37,13 +37,9 @@ jobs:
           pid_test=$!
 
           rc=0
-          wait "$pid_apt" || { echo "::error::apt-get install failed"; rc=1; }
           wait "$pid_rustup" || { echo "::error::rustup target add failed"; rc=1; }
           wait "$pid_test" || { echo "::error::make test failed"; rc=1; }
 
-          echo "::group::apt-get output"
-          cat /tmp/apt.log
-          echo "::endgroup::"
           echo "::group::rustup output"
           cat /tmp/rustup.log
           echo "::endgroup::"

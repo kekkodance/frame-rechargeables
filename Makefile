@@ -1,5 +1,10 @@
 CC ?= gcc
+HOST_ARCH := $(shell uname -m 2>/dev/null)
+ifeq ($(HOST_ARCH),aarch64)
+AARCH64_CC ?= $(CC)
+else
 AARCH64_CC ?= aarch64-linux-gnu-gcc
+endif
 
 COMMON_CFLAGS := -Os -flto -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
 	-ffunction-sections -fdata-sections
