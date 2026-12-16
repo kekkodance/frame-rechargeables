@@ -1051,6 +1051,28 @@
     );
   }
 
+  function UpdateNotifTitleIcon(props) {
+    return ReactMod.createElement(
+      "svg",
+      {
+        xmlns: "http://www.w3.org/2000/svg",
+        viewBox: "0 0 36 36",
+        fill: "none",
+        className: props && props.className ? props.className : undefined,
+      },
+      ReactMod.createElement("path", {
+        fillRule: "evenodd",
+        clipRule: "evenodd",
+        d: "M29 23V27H7V23H2V32H34V23H29Z",
+        fill: "currentColor",
+      }),
+      ReactMod.createElement("path", {
+        d: "M20 14.1716L24.5858 9.58578L27.4142 12.4142L18 21.8284L8.58582 12.4142L11.4142 9.58578L16 14.1715V2H20V14.1716Z",
+        fill: "currentColor",
+      })
+    );
+  }
+
   function makeWrappedSystemUpdateNotif(OrigSystemUpdateNotif) {
     return function FrameRechargeablesSystemUpdateWrapper(props) {
       const origResult = OrigSystemUpdateNotif(props);
@@ -1070,8 +1092,10 @@
         };
         /* Popup toast (ShortTemplate): direct string title and body props */
         if (typeof p.title === "string" && typeof p.body === "string") {
+          const toastIconClass = p.icon && p.icon.props && p.icon.props.className;
           return ReactMod.cloneElement(origResult, {
             logo: ReactMod.createElement(UpdateNotifLogo, { isToast: true }),
+            icon: ReactMod.createElement(UpdateNotifTitleIcon, { className: toastIconClass }),
             title: custom.title,
             body: custom.shortBody,
             onActivate: onActivate,
@@ -1081,7 +1105,10 @@
         if (Array.isArray(p.children) && p.children.length >= 2) {
           const nextChildren = p.children.slice();
           if (nextChildren[0] && nextChildren[0].props) {
+            const hdrIcon = nextChildren[0].props.icon;
+            const hdrIconClass = hdrIcon && hdrIcon.props && hdrIcon.props.className;
             nextChildren[0] = ReactMod.cloneElement(nextChildren[0], {
+              icon: ReactMod.createElement(UpdateNotifTitleIcon, { className: hdrIconClass }),
               title: custom.title,
             });
           }
