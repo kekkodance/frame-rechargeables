@@ -7,19 +7,27 @@
 //! Controller -> Steam Frame Controllers, and persists changes atomically to
 //! `~/.config/frame-rechargeables/chemistry`.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const INJECT_JS_TEMPLATE: &str = include_str!("../inject.js");
 const BINDING_NAME: &str = "__frameRechargeablesSetChemistry";
+const BINDING_APPLY_UPDATE: &str = "__frameRechargeablesApplyUpdate";
+const DEFAULT_REPO: &str = "kekkodance/frame-rechargeables";
 const CDP_HOST: &str = "127.0.0.1";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(15);
+const UPDATE_RETRY_DELAY: Duration = Duration::from_secs(60);
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 fn log(msg: &str) {
     println!("[frame-rechargeables-ui] {}", msg);
@@ -51,6 +59,51 @@ fn config_file() -> PathBuf {
     config_dir().join("chemistry")
 }
 
+fn notified_version_file() -> PathBuf {
+    config_dir().join("notified_version")
+}
+
+fn update_repo() -> String {
+    env::var("FRAME_RECHARGEABLES_REPO")
+        .ok()
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+                && !s.contains("..")
+        })
+        .unwrap_or_else(|| DEFAULT_REPO.to_string())
+}
+
+fn write_atomic_file(dst: &Path, tmp_name: &str, contents: &str) -> io::Result<()> {
+    let dir = dst
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent dir"))?;
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(tmp_name);
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, dst)
+}
+
+fn read_notified_version() -> Option<String> {
+    fs::read_to_string(notified_version_file())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_notified_version(tag: &str) -> io::Result<()> {
+    write_atomic_file(
+        &notified_version_file(),
+        ".notified_version.tmp",
+        &format!("{}\n", tag),
+    )
+}
+
 fn read_chemistry() -> &'static str {
     match fs::read_to_string(config_file()) {
         Ok(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -62,20 +115,16 @@ fn read_chemistry() -> &'static str {
     }
 }
 
-fn write_chemistry(val: &str) -> io::Result<()> {
+fn write_chemistry(val: &str) -> io::Result<Option<&'static str>> {
     let clean = match val.trim().to_ascii_lowercase().as_str() {
         "alkaline" => "alkaline",
         "nimh" | "ni-mh" => "nimh",
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
-    let dir = config_dir();
-    fs::create_dir_all(&dir)?;
-    let tmp = dir.join(".chemistry.tmp");
-    let dst = dir.join("chemistry");
-    fs::write(&tmp, format!("{}\n", clean))?;
-    fs::rename(&tmp, &dst)?;
+    let dst = config_file();
+    write_atomic_file(&dst, ".chemistry.tmp", &format!("{}\n", clean))?;
     log(&format!("Saved chemistry={} to {}", clean, dst.display()));
-    Ok(())
+    Ok(Some(clean))
 }
 
 fn build_inject_script() -> String {
@@ -194,16 +243,25 @@ const MAX_WS_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 const MAX_HTTP_RESPONSE_LEN: u64 = 4 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 128;
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const WS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq)]
 enum Json {
     Other,
+    Bool(bool),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
 }
 
 impl Json {
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
     fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s.as_str()),
@@ -267,8 +325,8 @@ impl<'a> JsonParser<'a> {
             b'"' => self.parse_string().map(Json::Str),
             b'{' => self.parse_object(),
             b'[' => self.parse_array(),
-            b't' => self.consume_literal(b"true").map(|_| Json::Other),
-            b'f' => self.consume_literal(b"false").map(|_| Json::Other),
+            b't' => self.consume_literal(b"true").map(|_| Json::Bool(true)),
+            b'f' => self.consume_literal(b"false").map(|_| Json::Bool(false)),
             b'n' => self.consume_literal(b"null").map(|_| Json::Other),
             b'-' | b'0'..=b'9' => self.parse_number(),
             _ => None,
@@ -480,20 +538,27 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
         let size_line = std::str::from_utf8(&body[pos..pos + crlf]).ok()?;
         let size_hex = size_line.split(';').next()?.trim();
         let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
-        pos += crlf + 2;
+        pos = pos.checked_add(crlf)?.checked_add(2)?;
         if chunk_len == 0 {
-            break;
-        }
-        if pos + chunk_len > body.len() {
+            if body.get(pos..pos + 2) == Some(b"\r\n")
+                || body[pos..].windows(4).any(|w| w == b"\r\n\r\n")
+            {
+                return Some(out);
+            }
             return None;
         }
-        out.extend_from_slice(&body[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if body.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
+        let end = pos.checked_add(chunk_len)?;
+        if end > body.len() {
+            return None;
         }
+        out.extend_from_slice(&body[pos..end]);
+        pos = end;
+        if body.get(pos..pos + 2) != Some(b"\r\n") {
+            return None;
+        }
+        pos += 2;
     }
-    Some(out)
+    None
 }
 
 fn parse_content_length(hdr_str: &str) -> Option<usize> {
@@ -505,6 +570,19 @@ fn parse_content_length(hdr_str: &str) -> Option<usize> {
         }
     }
     None
+}
+
+fn is_chunked_encoding(hdr_str: &str) -> bool {
+    for line in hdr_str.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
@@ -526,6 +604,7 @@ fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
     let mut hdr_end_opt: Option<usize> = None;
     let mut content_len: Option<usize> = None;
     let mut is_chunked = false;
+    let mut decoded_chunked: Option<Vec<u8>> = None;
 
     while (raw.len() as u64) < MAX_HTTP_RESPONSE_LEN {
         let n = match stream.read(&mut tmp) {
@@ -539,38 +618,66 @@ fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
         if hdr_end_opt.is_none() {
             if let Some(end) = find_header_end(&raw) {
                 let hdr_str = String::from_utf8_lossy(&raw[..end]);
+                let status_line = hdr_str.lines().next().unwrap_or("");
+                let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
+                if !status_line.starts_with("HTTP/") || status_code != "200" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected HTTP status: {}", status_line),
+                    ));
+                }
                 content_len = parse_content_length(&hdr_str);
-                is_chunked = hdr_str
-                    .to_ascii_lowercase()
-                    .contains("transfer-encoding: chunked");
+                is_chunked = is_chunked_encoding(&hdr_str);
                 hdr_end_opt = Some(end);
             }
         }
 
         if let Some(hdr_end) = hdr_end_opt {
-            if let Some(cl) = content_len {
-                if raw.len() >= hdr_end + cl {
+            if is_chunked {
+                if let Some(decoded) = decode_chunked(&raw[hdr_end..]) {
+                    decoded_chunked = Some(decoded);
                     break;
                 }
-            } else if is_chunked && raw[hdr_end..].windows(5).any(|w| w == b"0\r\n\r\n") {
-                break;
+            } else if let Some(cl) = content_len {
+                if cl as u64 > MAX_HTTP_RESPONSE_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP Content-Length too large",
+                    ));
+                }
+                if raw.len() >= hdr_end.saturating_add(cl) {
+                    break;
+                }
             }
         }
     }
 
     let hdr_end = hdr_end_opt
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
-    let body = if let Some(cl) = content_len {
-        let end = (hdr_end + cl).min(raw.len());
-        &raw[hdr_end..end]
-    } else {
-        &raw[hdr_end..]
-    };
     let decoded = if is_chunked {
-        decode_chunked(body)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid chunked body"))?
+        match decoded_chunked {
+            Some(d) => d,
+            None => decode_chunked(&raw[hdr_end..]).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid chunked body")
+            })?,
+        }
+    } else if let Some(cl) = content_len {
+        let needed = hdr_end.saturating_add(cl);
+        if raw.len() < needed {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated HTTP response",
+            ));
+        }
+        raw[hdr_end..needed].to_vec()
     } else {
-        body.to_vec()
+        if (raw.len() as u64) >= MAX_HTTP_RESPONSE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response too large",
+            ));
+        }
+        raw[hdr_end..].to_vec()
     };
     Ok(String::from_utf8_lossy(&decoded).into_owned())
 }
@@ -592,6 +699,8 @@ struct WebSocket {
     stream: TcpStream,
     buf: Vec<u8>,
     awaiting_pong: bool,
+    last_rx: Instant,
+    last_ping: Instant,
 }
 
 impl WebSocket {
@@ -604,6 +713,12 @@ impl WebSocket {
             host.parse()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
         };
+        if !ip.is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing non-loopback CDP WebSocket target",
+            ));
+        }
         let addr = SocketAddr::new(ip, port);
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -666,12 +781,15 @@ impl WebSocket {
         }
 
         let leftover = resp[hdr_end..].to_vec();
-        stream.set_read_timeout(Some(WS_HEARTBEAT_INTERVAL))?;
+        stream.set_read_timeout(Some(WS_POLL_INTERVAL))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let now = Instant::now();
         Ok(Self {
             stream,
             buf: leftover,
             awaiting_pong: false,
+            last_rx: now,
+            last_ping: now,
         })
     }
 
@@ -722,8 +840,9 @@ impl WebSocket {
         self.send_frame(0x1, text.as_bytes())
     }
 
-    fn recv_text(&mut self) -> io::Result<String> {
+    fn recv_text_or_tick(&mut self) -> io::Result<Option<String>> {
         let mut fragments = Vec::new();
+        let mut in_text_message = false;
         loop {
             let hdr = match self.read_exact_buf(2) {
                 Ok(h) => h,
@@ -731,21 +850,27 @@ impl WebSocket {
                     if (e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::TimedOut)
                         && self.buf.is_empty()
-                        && fragments.is_empty() =>
+                        && fragments.is_empty()
+                        && !in_text_message =>
                 {
                     if self.awaiting_pong {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "WebSocket heartbeat timed out",
-                        ));
+                        if self.last_ping.elapsed() >= WS_HEARTBEAT_INTERVAL {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "WebSocket heartbeat timed out",
+                            ));
+                        }
+                    } else if self.last_rx.elapsed() >= WS_HEARTBEAT_INTERVAL {
+                        self.awaiting_pong = true;
+                        self.last_ping = Instant::now();
+                        self.send_frame(0x9, b"hb")?;
                     }
-                    self.awaiting_pong = true;
-                    self.send_frame(0x9, b"hb")?;
-                    continue;
+                    return Ok(None);
                 }
                 Err(e) => return Err(e),
             };
             self.awaiting_pong = false;
+            self.last_rx = Instant::now();
             let fin = (hdr[0] & 0x80) != 0;
             let opcode = hdr[0] & 0x0F;
             let masked = (hdr[1] & 0x80) != 0;
@@ -789,7 +914,18 @@ impl WebSocket {
                     self.send_frame(0xA, &payload)?;
                 }
                 0xA => {} // Pong
-                0x1 | 0x0 => {
+                0x1 => {
+                    fragments.clear();
+                    fragments.extend_from_slice(&payload);
+                    if fin {
+                        return Ok(Some(String::from_utf8_lossy(&fragments).into_owned()));
+                    }
+                    in_text_message = true;
+                }
+                0x0 => {
+                    if !in_text_message {
+                        continue;
+                    }
                     if fragments.len().saturating_add(payload.len()) > MAX_WS_MESSAGE_LEN {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -798,10 +934,23 @@ impl WebSocket {
                     }
                     fragments.extend_from_slice(&payload);
                     if fin {
-                        return Ok(String::from_utf8_lossy(&fragments).into_owned());
+                        return Ok(Some(String::from_utf8_lossy(&fragments).into_owned()));
                     }
                 }
+                0x2 => {
+                    fragments.clear();
+                    in_text_message = false;
+                }
                 _ => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn recv_text(&mut self) -> io::Result<String> {
+        loop {
+            if let Some(text) = self.recv_text_or_tick()? {
+                return Ok(text);
             }
         }
     }
@@ -850,18 +999,529 @@ fn cdp_send(ws: &mut WebSocket, next_id: &mut u64, method: &str, params_json: Op
     ws.send_text(&msg)
 }
 
-fn run_session(ws_url: &str) -> io::Result<()> {
+fn config_mtime() -> Option<SystemTime> {
+    fs::metadata(config_file()).and_then(|m| m.modified()).ok()
+}
+
+fn push_chemistry_to_host(ws: &mut WebSocket, next_id: &mut u64, chem: &str) -> io::Result<()> {
+    let expr = format!(
+        "window.__frameRechargeablesUpdateFromHost && window.__frameRechargeablesUpdateFromHost({});",
+        json_escape_str(chem)
+    );
+    cdp_send(
+        ws,
+        next_id,
+        "Runtime.evaluate",
+        Some(&format!(
+            "{{\"expression\":{},\"awaitPromise\":false}}",
+            json_escape_str(&expr)
+        )),
+    )
+}
+
+/* ---- SemVer & background update checker / verified updater ---- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Str(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        match (self, other) {
+            (PreIdent::Num(a), PreIdent::Num(b)) => a.cmp(b),
+            (PreIdent::Num(_), PreIdent::Str(_)) => CmpOrdering::Less,
+            (PreIdent::Str(_), PreIdent::Num(_)) => CmpOrdering::Greater,
+            (PreIdent::Str(a), PreIdent::Str(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreIdent>,
+}
+
+impl SemVer {
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        let s = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+        let no_build = s.split_once('+').map(|(a, _)| a).unwrap_or(s);
+        let (core, pre_opt) = match no_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (no_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let mut pre = Vec::new();
+        if let Some(pre_str) = pre_opt {
+            if pre_str.is_empty() {
+                return None;
+            }
+            for id in pre_str.split('.') {
+                if id.is_empty() {
+                    return None;
+                }
+                if id.bytes().all(|b| b.is_ascii_digit()) {
+                    pre.push(PreIdent::Num(id.parse::<u64>().ok()?));
+                } else {
+                    pre.push(PreIdent::Str(id.to_string()));
+                }
+            }
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+
+    fn is_prerelease(&self) -> bool {
+        !self.pre.is_empty()
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => CmpOrdering::Equal,
+                (true, false) => CmpOrdering::Greater,
+                (false, true) => CmpOrdering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_valid_release_tag(tag: &str) -> bool {
+    tag.starts_with('v')
+        && tag.len() >= 2
+        && tag.len() <= 64
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && SemVer::parse(tag).is_some()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AvailableUpdate {
+    tag: String,
+    is_prerelease: bool,
+    force_notify: bool,
+}
+
+struct SharedUpdateState {
+    available: Mutex<Option<AvailableUpdate>>,
+    updating: AtomicBool,
+}
+
+impl SharedUpdateState {
+    fn new() -> Self {
+        Self {
+            available: Mutex::new(None),
+            updating: AtomicBool::new(false),
+        }
+    }
+}
+
+fn select_best_release_from_json(
+    json_body: &str,
+    current: &SemVer,
+    include_prereleases: bool,
+) -> Option<AvailableUpdate> {
+    let parsed = JsonParser::parse(json_body)?;
+    let items = parsed.as_arr()?;
+    let mut best: Option<(SemVer, AvailableUpdate)> = None;
+    for item in items {
+        if item.get("draft").and_then(Json::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(Json::as_str) else {
+            continue;
+        };
+        if !is_valid_release_tag(tag) {
+            continue;
+        }
+        let Some(ver) = SemVer::parse(tag) else {
+            continue;
+        };
+        let is_pre = item
+            .get("prerelease")
+            .and_then(Json::as_bool)
+            .unwrap_or_else(|| ver.is_prerelease())
+            || ver.is_prerelease();
+        if is_pre && !include_prereleases {
+            continue;
+        }
+        if ver <= *current {
+            continue;
+        }
+        let is_better = match &best {
+            Some((best_ver, _)) => ver > *best_ver,
+            None => true,
+        };
+        if is_better {
+            best = Some((
+                ver,
+                AvailableUpdate {
+                    tag: tag.to_string(),
+                    is_prerelease: is_pre,
+                    force_notify: false,
+                },
+            ));
+        }
+    }
+    best.map(|(_, upd)| upd)
+}
+
+fn check_for_update() -> Result<Option<AvailableUpdate>, String> {
+    if env::var("FRAME_RECHARGEABLES_NO_UPDATE_CHECK").as_deref() == Ok("1") {
+        return Ok(None);
+    }
+    if let Ok(test_tag) = env::var("FRAME_RECHARGEABLES_TEST_UPDATE") {
+        let trimmed = test_tag.trim();
+        if is_valid_release_tag(trimmed) {
+            let is_pre = SemVer::parse(trimmed)
+                .map(|v| v.is_prerelease())
+                .unwrap_or(false);
+            return Ok(Some(AvailableUpdate {
+                tag: trimmed.to_string(),
+                is_prerelease: is_pre,
+                force_notify: true,
+            }));
+        }
+    }
+
+    let current = SemVer::parse(env!("CARGO_PKG_VERSION"))
+        .ok_or_else(|| "invalid package version".to_string())?;
+    let include_prereleases = current.is_prerelease();
+    let repo = update_repo();
+
+    if include_prereleases {
+        let url = format!("https://api.github.com/repos/{}/releases?per_page=15", repo);
+        let out = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "20",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "User-Agent: frame-rechargeables-ui",
+                &url,
+            ])
+            .output()
+            .map_err(|e| format!("failed to run curl: {}", e))?;
+        if !out.status.success() {
+            return Err(format!("GitHub releases API query failed ({})", out.status));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        Ok(select_best_release_from_json(&body, &current, true))
+    } else {
+        let url = format!("https://github.com/{}/releases/latest", repo);
+        let out = Command::new("curl")
+            .args([
+                "-fsSLI",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "20",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{url_effective}",
+                &url,
+            ])
+            .output()
+            .map_err(|e| format!("failed to run curl: {}", e))?;
+        if !out.status.success() {
+            return Err(format!("GitHub latest release check failed ({})", out.status));
+        }
+        let eff = String::from_utf8_lossy(&out.stdout);
+        let Some((_, tag)) = eff.trim().rsplit_once("/releases/tag/") else {
+            return Ok(None);
+        };
+        if !is_valid_release_tag(tag) {
+            return Ok(None);
+        }
+        let Some(ver) = SemVer::parse(tag) else {
+            return Ok(None);
+        };
+        if !ver.is_prerelease() && ver > current {
+            Ok(Some(AvailableUpdate {
+                tag: tag.to_string(),
+                is_prerelease: false,
+                force_notify: false,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn spawn_update_checker(state: Arc<SharedUpdateState>) {
+    if env::var("FRAME_RECHARGEABLES_NO_UPDATE_CHECK").as_deref() == Ok("1") {
+        return;
+    }
+    thread::spawn(move || {
+        let is_test = env::var("FRAME_RECHARGEABLES_TEST_UPDATE")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !is_test {
+            thread::sleep(UPDATE_INITIAL_DELAY);
+        }
+        let mut retried_boot = false;
+        loop {
+            match check_for_update() {
+                Ok(Some(upd)) => {
+                    log(&format!(
+                        "Update available: {} (current v{}, prerelease={})",
+                        upd.tag,
+                        env!("CARGO_PKG_VERSION"),
+                        upd.is_prerelease
+                    ));
+                    if let Ok(mut guard) = state.available.lock() {
+                        *guard = Some(upd);
+                    }
+                    retried_boot = true;
+                    thread::sleep(UPDATE_CHECK_INTERVAL);
+                }
+                Ok(None) => {
+                    retried_boot = true;
+                    thread::sleep(UPDATE_CHECK_INTERVAL);
+                }
+                Err(e) => {
+                    log(&format!("Update check failed: {}", e));
+                    if !retried_boot {
+                        retried_boot = true;
+                        thread::sleep(UPDATE_RETRY_DELAY);
+                    } else {
+                        thread::sleep(UPDATE_CHECK_INTERVAL);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn run_verified_update(tag: &str, tx: &mpsc::Sender<(String, String)>) -> Result<(), String> {
+    static UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let repo = update_repo();
+    let base = format!("https://github.com/{}/releases/download/{}", repo, tag);
+
+    let tmp_dir = env::temp_dir().join(format!(
+        "frame-rechargeables-update-{}-{}",
+        std::process::id(),
+        seq
+    ));
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {}", e))?;
+
+    let cleanup_tmp = |dir: &Path| {
+        let _ = fs::remove_dir_all(dir);
+    };
+
+    let sums_path = tmp_dir.join("SHA256SUMS.txt");
+    let install_path = tmp_dir.join("install.sh");
+
+    for (name, dst) in [("SHA256SUMS.txt", &sums_path), ("install.sh", &install_path)] {
+        let url = format!("{}/{}", base, name);
+        let status = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "60",
+                &url,
+                "-o",
+            ])
+            .arg(dst)
+            .status()
+            .map_err(|e| {
+                cleanup_tmp(&tmp_dir);
+                format!("failed to run curl for {}: {}", name, e)
+            })?;
+        if !status.success() {
+            cleanup_tmp(&tmp_dir);
+            return Err(format!("failed to download {} for {}", name, tag));
+        }
+    }
+
+    let sums_text = fs::read_to_string(&sums_path).map_err(|e| {
+        cleanup_tmp(&tmp_dir);
+        format!("failed to read SHA256SUMS.txt: {}", e)
+    })?;
+    let install_sum_line = sums_text.lines().find(|line| {
+        let trimmed = line.trim();
+        trimmed.ends_with(" install.sh")
+            || trimmed.ends_with("\tinstall.sh")
+            || trimmed.ends_with(" *install.sh")
+    });
+    let Some(sum_line) = install_sum_line else {
+        cleanup_tmp(&tmp_dir);
+        return Err(format!("SHA256SUMS.txt for {} is missing install.sh entry", tag));
+    };
+    let verify_path = tmp_dir.join("verify.sha256");
+    fs::write(&verify_path, format!("{}\n", sum_line)).map_err(|e| {
+        cleanup_tmp(&tmp_dir);
+        format!("failed to write verify.sha256: {}", e)
+    })?;
+
+    let verify_status = Command::new("sha256sum")
+        .args(["-c", "verify.sha256"])
+        .current_dir(&tmp_dir)
+        .status()
+        .map_err(|e| {
+            cleanup_tmp(&tmp_dir);
+            format!("failed to run sha256sum: {}", e)
+        })?;
+    if !verify_status.success() {
+        cleanup_tmp(&tmp_dir);
+        return Err("SHA-256 verification failed for install.sh".to_string());
+    }
+
+    let _ = tx.send(("installing".to_string(), tag.to_string()));
+
+    // Launch install.sh in a transient systemd user unit outside frame-rechargeables-ui.service's
+    // cgroup so stopping this service during upgrade does not kill the installer mid-flight.
+    // Using --wait without --pty/--pipe waits over D-Bus without tying the transient unit's
+    // lifetime to this process: if install.sh fails before stopping our service we catch the
+    // exact failure; if it succeeds it stops our service and finishes cleanly on its own.
+    let unit_name = format!("frame-rechargeables-updater-{}-{}", std::process::id(), seq);
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--user",
+        "--wait",
+        &format!("--unit={}", unit_name),
+        "--collect",
+        &format!("--setenv=FRAME_RECHARGEABLES_REPO={}", repo),
+        &format!("--setenv=FRAME_RECHARGEABLES_VERSION={}", tag),
+        "--setenv=FRAME_RECHARGEABLES_AUTO_RESTART=1",
+        "--setenv=NO_COLOR=1",
+        "/bin/sh",
+        "-c",
+        "trap 'rm -rf \"$1\"' EXIT; /bin/sh \"$2\"",
+        "_",
+    ])
+    .arg(&tmp_dir)
+    .arg(&install_path);
+
+    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
+        let bus = format!("{}/bus", xdg);
+        if !xdg.is_empty()
+            && Path::new(&bus).exists()
+            && env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default().is_empty()
+        {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", bus));
+        }
+    }
+
+    let out = cmd.output().map_err(|e| {
+        cleanup_tmp(&tmp_dir);
+        format!("failed to start systemd-run updater: {}", e)
+    })?;
+    if !out.status.success() {
+        cleanup_tmp(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("update installer failed ({})", out.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
+fn push_update_notification(
+    ws: &mut WebSocket,
+    next_id: &mut u64,
+    upd: &AvailableUpdate,
+) -> io::Result<()> {
+    let expr = format!(
+        "window.__frameRechargeablesNotifyUpdate && window.__frameRechargeablesNotifyUpdate({}, {}, {});",
+        json_escape_str(&upd.tag),
+        json_escape_str(env!("CARGO_PKG_VERSION")),
+        if upd.is_prerelease { "true" } else { "false" }
+    );
+    cdp_send(
+        ws,
+        next_id,
+        "Runtime.evaluate",
+        Some(&format!(
+            "{{\"expression\":{},\"awaitPromise\":false}}",
+            json_escape_str(&expr)
+        )),
+    )
+}
+
+fn push_update_status(
+    ws: &mut WebSocket,
+    next_id: &mut u64,
+    status: &str,
+    message: &str,
+) -> io::Result<()> {
+    let expr = format!(
+        "window.__frameRechargeablesOnUpdateStatus && window.__frameRechargeablesOnUpdateStatus({}, {});",
+        json_escape_str(status),
+        json_escape_str(message)
+    );
+    cdp_send(
+        ws,
+        next_id,
+        "Runtime.evaluate",
+        Some(&format!(
+            "{{\"expression\":{},\"awaitPromise\":false}}",
+            json_escape_str(&expr)
+        )),
+    )
+}
+
+fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Result<()> {
     log(&format!("Connecting to SharedJSContext: {}", ws_url));
     let mut ws = WebSocket::connect(ws_url)?;
     let mut next_id = 1u64;
 
+    let mut last_chem = read_chemistry();
+    let mut last_mtime = config_mtime();
+    let mut last_config_poll = Instant::now();
+    let mut sent_update_tag: Option<String> = None;
+    let (update_status_tx, update_status_rx) = mpsc::channel::<(String, String)>();
+
     let script = build_inject_script();
     let script_escaped = json_escape_str(&script);
-    let binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_NAME));
+    let chem_binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_NAME));
+    let update_binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_APPLY_UPDATE));
 
     cdp_send(&mut ws, &mut next_id, "Runtime.enable", None)?;
     cdp_send(&mut ws, &mut next_id, "Page.enable", None)?;
-    cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&binding_params))?;
+    cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
+    cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
     cdp_send(
         &mut ws,
         &mut next_id,
@@ -874,23 +1534,153 @@ fn run_session(ws_url: &str) -> io::Result<()> {
         "Runtime.evaluate",
         Some(&format!("{{\"expression\":{},\"awaitPromise\":false}}", script_escaped)),
     )?;
-    log("Injected Battery Chemistry UI into SharedJSContext");
+    push_update_status(
+        &mut ws,
+        &mut next_id,
+        "complete",
+        &format!("v{}", env!("CARGO_PKG_VERSION")),
+    )?;
+    log("Sent Battery Chemistry UI injection commands to SharedJSContext");
 
     loop {
-        let raw = ws.recv_text()?;
+        while let Ok((status, message)) = update_status_rx.try_recv() {
+            push_update_status(&mut ws, &mut next_id, &status, &message)?;
+        }
+
+        if let Ok(guard) = update_state.available.lock() {
+            if let Some(upd) = guard.as_ref().cloned() {
+                drop(guard);
+                let already_sent = sent_update_tag.as_deref() == Some(upd.tag.as_str());
+                let already_notified = !upd.force_notify
+                    && read_notified_version().as_deref() == Some(upd.tag.as_str());
+                if !already_sent && !already_notified {
+                    if !upd.force_notify {
+                        if let Err(e) = write_notified_version(&upd.tag) {
+                            log(&format!("Failed to record notified_version: {}", e));
+                        }
+                    }
+                    push_update_notification(&mut ws, &mut next_id, &upd)?;
+                    log(&format!("Sent native update notification for {}", upd.tag));
+                    sent_update_tag = Some(upd.tag);
+                } else if !already_sent {
+                    sent_update_tag = Some(upd.tag);
+                }
+            }
+        }
+
+        let maybe_raw = ws.recv_text_or_tick()?;
+        if last_config_poll.elapsed() >= WS_POLL_INTERVAL {
+            last_config_poll = Instant::now();
+            let mtime = config_mtime();
+            if mtime != last_mtime {
+                last_mtime = mtime;
+                let chem = read_chemistry();
+                if chem != last_chem {
+                    last_chem = chem;
+                    log(&format!("Detected external config change: chemistry={}", chem));
+                    push_chemistry_to_host(&mut ws, &mut next_id, chem)?;
+                }
+            }
+        }
+        let Some(raw) = maybe_raw else {
+            continue;
+        };
         let Some(msg) = JsonParser::parse(&raw) else {
             continue;
         };
         let Some(method) = msg.get("method").and_then(Json::as_str) else {
+            if let Some(err) = msg.get("error") {
+                let err_msg = err
+                    .get("message")
+                    .and_then(Json::as_str)
+                    .unwrap_or("unknown CDP error");
+                log(&format!("CDP command error: {}", err_msg));
+            } else if let Some(exc) = msg
+                .get("result")
+                .and_then(|r| r.get("exceptionDetails"))
+            {
+                let text = exc
+                    .get("text")
+                    .and_then(Json::as_str)
+                    .unwrap_or("uncaught JS exception");
+                log(&format!("CDP evaluate exception: {}", text));
+            }
             continue;
         };
 
         if method == "Runtime.bindingCalled" {
             if let Some(params) = msg.get("params") {
-                if params.get("name").and_then(Json::as_str) == Some(BINDING_NAME) {
-                    if let Some(payload) = params.get("payload").and_then(Json::as_str) {
-                        if let Err(e) = write_chemistry(payload) {
-                            log(&format!("Error saving chemistry: {}", e));
+                let name = params.get("name").and_then(Json::as_str);
+                let payload = params.get("payload").and_then(Json::as_str);
+                if name == Some(BINDING_NAME) {
+                    if let Some(val) = payload {
+                        match write_chemistry(val) {
+                            Ok(Some(saved)) => {
+                                last_chem = saved;
+                                last_mtime = config_mtime();
+                            }
+                            Ok(None) => {}
+                            Err(e) => log(&format!("Error saving chemistry: {}", e)),
+                        }
+                    }
+                } else if name == Some(BINDING_APPLY_UPDATE) {
+                    if let Some(requested_tag) = payload {
+                        if !is_valid_release_tag(requested_tag) {
+                            log(&format!("Ignoring invalid update tag: {}", requested_tag));
+                            push_update_status(
+                                &mut ws,
+                                &mut next_id,
+                                "error",
+                                "Invalid update tag.",
+                            )?;
+                        } else if update_state
+                            .updating
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            let tag_owned = requested_tag.to_string();
+                            let tx = update_status_tx.clone();
+                            let state_clone = Arc::clone(update_state);
+                            log(&format!("Starting verified update to {}", tag_owned));
+                            thread::spawn(move || {
+                                // Confirm requested tag matches our cached update, or refresh on demand
+                                // if the daemon restarted while the notification sat in the QAM tray.
+                                let mut expected = state_clone
+                                    .available
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone());
+                                if expected.as_ref().map(|u| u.tag.as_str()) != Some(tag_owned.as_str()) {
+                                    if let Ok(Some(fresh)) = check_for_update() {
+                                        if let Ok(mut g) = state_clone.available.lock() {
+                                            *g = Some(fresh.clone());
+                                        }
+                                        expected = Some(fresh);
+                                    }
+                                }
+                                if expected.as_ref().map(|u| u.tag.as_str()) != Some(tag_owned.as_str()) {
+                                    log(&format!("Rejecting unverified update request: {}", tag_owned));
+                                    state_clone.updating.store(false, Ordering::SeqCst);
+                                    let _ = tx.send((
+                                        "error".to_string(),
+                                        "Requested update version is no longer available.".to_string(),
+                                    ));
+                                    return;
+                                }
+
+                                match run_verified_update(&tag_owned, &tx) {
+                                    Ok(()) => {
+                                        log(&format!("Update to {} completed", tag_owned));
+                                        state_clone.updating.store(false, Ordering::SeqCst);
+                                        let _ = tx.send(("complete".to_string(), tag_owned));
+                                    }
+                                    Err(e) => {
+                                        log(&format!("Update to {} failed: {}", tag_owned, e));
+                                        state_clone.updating.store(false, Ordering::SeqCst);
+                                        let _ = tx.send(("error".to_string(), e));
+                                    }
+                                }
+                            });
                         }
                     }
                 }
@@ -920,19 +1710,28 @@ fn run_session(ws_url: &str) -> io::Result<()> {
                     }
                 }
             }
-        } else if method == "Page.loadEventFired" || method == "Runtime.executionContextCreated" {
+        } else if method == "Page.loadEventFired" {
             let chem = read_chemistry();
-            let expr = format!(
-                "window.__frameRechargeablesUpdateFromHost && window.__frameRechargeablesUpdateFromHost({});",
-                json_escape_str(chem)
-            );
-            let _ = cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&binding_params));
-            let _ = cdp_send(
+            last_chem = chem;
+            last_mtime = config_mtime();
+            last_config_poll = Instant::now();
+            let reload_script = json_escape_str(&build_inject_script());
+            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
+            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
+            cdp_send(
                 &mut ws,
                 &mut next_id,
                 "Runtime.evaluate",
-                Some(&format!("{{\"expression\":{},\"awaitPromise\":false}}", json_escape_str(&expr))),
-            );
+                Some(&format!("{{\"expression\":{},\"awaitPromise\":false}}", reload_script)),
+            )?;
+        } else if method == "Runtime.executionContextCreated" {
+            let chem = read_chemistry();
+            last_chem = chem;
+            last_mtime = config_mtime();
+            last_config_poll = Instant::now();
+            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
+            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
+            push_chemistry_to_host(&mut ws, &mut next_id, chem)?;
         }
     }
 }
@@ -951,9 +1750,12 @@ fn main() {
         config_file().display()
     ));
 
+    let update_state = Arc::new(SharedUpdateState::new());
+    spawn_update_checker(Arc::clone(&update_state));
+
     loop {
         if let Some(ws_url) = find_shared_js_target(port) {
-            if let Err(e) = run_session(&ws_url) {
+            if let Err(e) = run_session(&ws_url, &update_state) {
                 log(&format!("CDP session ended ({}); reconnecting in 3s...", e));
             }
         }
@@ -1005,6 +1807,9 @@ mod tests {
         assert!(script.contains("bIsLeftController"));
         assert!(script.contains("dropDownControlRef"));
         assert!(script.contains("Battery Chemistry"));
+        assert!(script.contains("#Notification_SystemUpdateAvailable_Title"));
+        assert!(script.contains("__frameRechargeablesNotifyUpdate"));
+        assert!(script.contains("__frameRechargeablesApplyUpdate"));
     }
 
     #[test]
@@ -1110,5 +1915,126 @@ mod tests {
         let got = http_get_localhost(port, "/json").expect("http_get_localhost");
         assert_eq!(got, body);
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_decode_chunked_embedded_terminator_and_overflow() {
+        let payload = b"hello 0\r\n\r\n world";
+        let encoded = format!("{:x}\r\n{}\r\n0\r\n\r\n", payload.len(), std::str::from_utf8(payload).unwrap());
+        assert_eq!(decode_chunked(encoded.as_bytes()), Some(payload.to_vec()));
+        // Incomplete chunked stream must return None
+        assert_eq!(decode_chunked(b"5\r\nhello\r\n"), None);
+        // Overflowing chunk length must return None cleanly
+        assert_eq!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn test_http_get_rejects_non_200_and_huge_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 1024];
+            let _ = conn.read(&mut req_buf);
+            conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .expect("write 404");
+
+            let (mut conn2, _) = listener.accept().expect("accept 2");
+            let _ = conn2.read(&mut req_buf);
+            conn2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n")
+                .expect("write huge cl");
+        });
+
+        assert!(http_get_localhost(port, "/json").is_err());
+        assert!(http_get_localhost(port, "/json").is_err());
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_websocket_ignores_fragmented_binary_before_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 4096];
+            let n = conn.read(&mut req_buf).expect("read req");
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                .expect("key")
+                .trim()
+                .to_string();
+            let accept = base64_encode(&sha1(format!("{}{}", key, WS_GUID).as_bytes()));
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept
+            );
+            conn.write_all(resp.as_bytes()).expect("write resp");
+
+            // Fragmented binary message (0x02 fin=0, then 0x80 fin=1 continuation)
+            conn.write_all(&[0x02, 3, 1, 2, 3]).expect("bin start");
+            conn.write_all(&[0x80, 2, 4, 5]).expect("bin cont");
+            // Valid text message
+            conn.write_all(&[0x81, 2, b'o', b'k']).expect("text");
+        });
+
+        let mut ws = WebSocket::connect(&format!("ws://127.0.0.1:{}/devtools/page/TEST", port))
+            .expect("connect");
+        assert_eq!(ws.recv_text().expect("recv"), "ok");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_semver_ordering_and_prereleases() {
+        let v015 = SemVer::parse("v0.1.5").unwrap();
+        let rc2 = SemVer::parse("v0.1.6-rc.2").unwrap();
+        let rc10 = SemVer::parse("v0.1.6-rc.10").unwrap();
+        let v016 = SemVer::parse("0.1.6").unwrap();
+        let next_rc = SemVer::parse("v0.1.7-rc.1").unwrap();
+
+        assert!(!v015.is_prerelease());
+        assert!(rc2.is_prerelease());
+        assert!(v015 < rc2);
+        assert!(rc2 < rc10);
+        assert!(rc10 < v016);
+        assert!(v016 < next_rc);
+
+        assert!(is_valid_release_tag("v0.1.6-rc.5"));
+        assert!(is_valid_release_tag("v1.2.3"));
+        assert!(!is_valid_release_tag("0.1.6"));
+        assert!(!is_valid_release_tag("v0.1.6;rm -rf /"));
+    }
+
+    #[test]
+    fn test_release_selection_stable_vs_prerelease() {
+        let releases = r#"[
+            {"tag_name": "v0.1.7-rc.1", "draft": false, "prerelease": true},
+            {"tag_name": "v0.1.6-rc.6", "draft": false, "prerelease": true},
+            {"tag_name": "v0.1.6-rc.5", "draft": false, "prerelease": true},
+            {"tag_name": "v0.1.6", "draft": true, "prerelease": false},
+            {"tag_name": "v0.1.5", "draft": false, "prerelease": false}
+        ]"#;
+
+        // Stable user on 0.1.5 ignores prereleases and drafts
+        let stable_cur = SemVer::parse("0.1.5").unwrap();
+        assert_eq!(select_best_release_from_json(releases, &stable_cur, false), None);
+
+        // Prerelease user on 0.1.6-rc.5 receives the newest non-draft prerelease (v0.1.7-rc.1)
+        let pre_cur = SemVer::parse("0.1.6-rc.5").unwrap();
+        let picked = select_best_release_from_json(releases, &pre_cur, true).unwrap();
+        assert_eq!(picked.tag, "v0.1.7-rc.1");
+        assert!(picked.is_prerelease);
+
+        // Prerelease user on 0.1.6-rc.5 also gets promoted to final stable 0.1.6 once published
+        let with_stable = r#"[
+            {"tag_name": "v0.1.6", "draft": false, "prerelease": false},
+            {"tag_name": "v0.1.6-rc.5", "draft": false, "prerelease": true}
+        ]"#;
+        let promoted = select_best_release_from_json(with_stable, &pre_cur, true).unwrap();
+        assert_eq!(promoted.tag, "v0.1.6");
+        assert!(!promoted.is_prerelease);
     }
 }

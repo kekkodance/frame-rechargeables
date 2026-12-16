@@ -8,8 +8,8 @@ STEAMVR_DROPIN_DIR="${SYSTEMD_USER_DIR}/steamvr.service.d"
 STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
 UI_SERVICE="${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service"
 
-# ANSI colors (disabled if NO_COLOR is set or output is not a terminal)
-if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ -w /dev/tty ]; }; then
+# ANSI colors (disabled if NO_COLOR is set or stdout is not a terminal)
+if [ -z "${NO_COLOR:-}" ] && [ -t 1 ]; then
     C_RESET="$(printf '\033[0m')"
     C_BOLD="$(printf '\033[1m')"
     C_GREEN="$(printf '\033[32m')"
@@ -37,9 +37,10 @@ warn() {
 
 systemctl_user() {
     USER_RUNTIME_DIR="/run/user/$(id -u)"
-    if [ -S "${USER_RUNTIME_DIR}/bus" ] && [ "${XDG_RUNTIME_DIR:-}" != "$USER_RUNTIME_DIR" ]; then
+    USER_BUS_ADDR="unix:path=${USER_RUNTIME_DIR}/bus"
+    if [ -S "${USER_RUNTIME_DIR}/bus" ] && { [ "${XDG_RUNTIME_DIR:-}" != "$USER_RUNTIME_DIR" ] || [ "${DBUS_SESSION_BUS_ADDRESS:-}" != "$USER_BUS_ADDR" ]; }; then
         XDG_RUNTIME_DIR="$USER_RUNTIME_DIR" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=${USER_RUNTIME_DIR}/bus" \
+        DBUS_SESSION_BUS_ADDRESS="$USER_BUS_ADDR" \
             systemctl --user "$@"
     else
         systemctl --user "$@"
@@ -71,14 +72,18 @@ if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
     printf 'this Desktop/Konsole session (similar to a quick reboot). This is normal.\n\n'
     if [ "${FRAME_RECHARGEABLES_NO_RESTART:-0}" = "1" ]; then
         log "Skipping SteamVR restart (FRAME_RECHARGEABLES_NO_RESTART=1)."
-    elif [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" = "1" ] || [ ! -r /dev/tty ]; then
+    elif [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" = "1" ] || ! ( : </dev/tty ) 2>/dev/null; then
         log "Restarting steamvr.service..."
         systemctl_user restart steamvr.service || true
     else
         trap 'printf "\n"; log "Skipped SteamVR restart. Reboot or restart SteamVR later to finish unloading."; exit 0' INT
         printf '%sPress Enter to restart SteamVR now (or Ctrl+C to do it later)...%s ' "${C_YELLOW}${C_BOLD}" "$C_RESET"
-        read -r _ </dev/tty || true
-        log "Restarting steamvr.service..."
-        systemctl_user restart steamvr.service || true
+        if read -r _ </dev/tty; then
+            log "Restarting steamvr.service..."
+            systemctl_user restart steamvr.service || true
+        else
+            printf '\n'
+            log "Skipped SteamVR restart. Reboot or restart SteamVR later to finish unloading."
+        fi
     fi
 fi

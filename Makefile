@@ -1,8 +1,13 @@
 CC ?= gcc
+HOST_ARCH := $(shell uname -m 2>/dev/null)
+ifeq ($(HOST_ARCH),aarch64)
+AARCH64_CC ?= $(CC)
+else
 AARCH64_CC ?= aarch64-linux-gnu-gcc
+endif
 
 COMMON_CFLAGS := -Os -flto -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
-	-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables
+	-ffunction-sections -fdata-sections
 CFLAGS ?= $(COMMON_CFLAGS)
 AARCH64_CPU_FLAG := $(shell $(AARCH64_CC) -mcpu=cortex-a720 -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mcpu=cortex-a720 || echo -march=armv9-a)
 AARCH64_CFLAGS := $(COMMON_CFLAGS) $(AARCH64_CPU_FLAG)
@@ -32,14 +37,23 @@ aarch64-ui: | dist
 	cp ui/target/aarch64-unknown-linux-musl/release/frame-rechargeables-ui dist/frame-rechargeables-ui
 
 aarch64-zig: | dist
-	zig cc -target aarch64-linux-gnu.2.17 $(COMMON_CFLAGS) -mcpu=cortex_a720 -o dist/libframe_rechargeables.so driver/frame_rechargeables.c -shared -Wl,--as-needed -Wl,--gc-sections -Wl,--strip-all -lpthread -ldl -lm
+	zig cc -target aarch64-linux-gnu.2.17 $(COMMON_CFLAGS) -mcpu=cortex-a720 -o dist/libframe_rechargeables.so driver/frame_rechargeables.c $(LDFLAGS)
 	cd ui && cargo build --release --target aarch64-unknown-linux-musl
 	cp ui/target/aarch64-unknown-linux-musl/release/frame-rechargeables-ui dist/frame-rechargeables-ui
 
 test:
 	sh -n install.sh
 	sh -n uninstall.sh
-	$(CC) $(CFLAGS) -o /tmp/libframe_rechargeables_test.so driver/frame_rechargeables.c $(LDFLAGS) && rm -f /tmp/libframe_rechargeables_test.so
+	if command -v node >/dev/null 2>&1; then node --check ui/inject.js; fi
+	tmp_dir="$$(mktemp -d)" && trap 'rm -rf "$$tmp_dir"' EXIT && \
+		$(CC) $(CFLAGS) -o "$$tmp_dir/libframe_rechargeables.so" driver/frame_rechargeables.c $(LDFLAGS) && \
+		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/test_driver" driver/test_driver.c -lpthread -ldl -lm && \
+		"$$tmp_dir/test_driver" && \
+		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nvoid *lookup_malloc(void){return dlsym(RTLD_NEXT,"malloc");}\n' > "$$tmp_dir/plugin.c" && \
+		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libplugin.so" "$$tmp_dir/plugin.c" -ldl && \
+		printf '#include <assert.h>\n#include <dlfcn.h>\n#include <stdlib.h>\nint main(int c,char **v){assert(c==2);void *h=dlopen(v[1],RTLD_LAZY|RTLD_LOCAL);assert(h);void *(*fn)(void)=(void *(*)(void))dlsym(h,"lookup_malloc");assert(fn);void *(*m)(size_t)=(void *(*)(size_t))fn();assert(m);void *p=m(16);assert(p);free(p);dlclose(h);return 0;}\n' > "$$tmp_dir/rtld_test.c" && \
+		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/rtld_test" "$$tmp_dir/rtld_test.c" -ldl && \
+		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/rtld_test" "$$tmp_dir/libplugin.so"
 	cd ui && cargo clippy --all-targets -- -D warnings
 	cd ui && cargo test
 
