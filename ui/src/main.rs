@@ -128,7 +128,16 @@ fn write_chemistry(val: &str) -> io::Result<Option<&'static str>> {
 }
 
 fn build_inject_script() -> String {
-    INJECT_JS_TEMPLATE.replace("__INITIAL_CHEMISTRY__", read_chemistry())
+    let digest = sha1(INJECT_JS_TEMPLATE.as_bytes());
+    let mut hash_hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash_hex, "{:02x}", b);
+    }
+    let script_id = format!("{}-{}", env!("CARGO_PKG_VERSION"), hash_hex);
+    INJECT_JS_TEMPLATE
+        .replace("__INITIAL_CHEMISTRY__", read_chemistry())
+        .replace("__SCRIPT_ID__", &script_id)
 }
 
 /* ---- SHA-1 (RFC 3174) & Base64 (RFC 4648) ---- */
@@ -1845,8 +1854,9 @@ mod tests {
 
     #[test]
     fn test_embedded_inject_js_valid() {
-        let script = INJECT_JS_TEMPLATE.replace("__INITIAL_CHEMISTRY__", "nimh");
+        let script = build_inject_script();
         assert!(!script.contains("__INITIAL_CHEMISTRY__"));
+        assert!(!script.contains("__SCRIPT_ID__"));
         assert!(script.contains("#Settings_Controller_Battery"));
         assert!(script.contains("bIsLeftController"));
         assert!(script.contains("dropDownControlRef"));
@@ -1854,6 +1864,8 @@ mod tests {
         assert!(script.contains("#Notification_SystemUpdateAvailable_Title"));
         assert!(script.contains("__frameRechargeablesNotifyUpdate"));
         assert!(script.contains("__frameRechargeablesApplyUpdate"));
+        assert!(script.contains("__frameRechargeablesDispose"));
+        assert!(script.contains("bEnableInReducedUI"));
     }
 
     #[test]

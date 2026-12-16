@@ -10,9 +10,13 @@
   "use strict";
 
   const INITIAL_CHEM = "__INITIAL_CHEMISTRY__";
+  const SCRIPT_ID = "__SCRIPT_ID__";
 
   if (!window.__frameRechargeablesListeners) {
     window.__frameRechargeablesListeners = new Set();
+  }
+  if (!window.__frameRechargeablesUpdateStatusListeners) {
+    window.__frameRechargeablesUpdateStatusListeners = new Set();
   }
 
   window.__frameRechargeablesUpdateFromHost = function (val) {
@@ -26,13 +30,27 @@
   };
 
   if (window.__frameRechargeablesInstalled) {
-    window.__frameRechargeablesUpdateFromHost(INITIAL_CHEM);
-    return;
+    if (
+      window.__frameRechargeablesScriptId === SCRIPT_ID ||
+      typeof window.__frameRechargeablesDispose !== "function"
+    ) {
+      window.__frameRechargeablesUpdateFromHost(INITIAL_CHEM);
+      return;
+    }
+    try {
+      window.__frameRechargeablesDispose();
+    } catch (_) {}
   }
+
   window.__frameRechargeablesChemistry = INITIAL_CHEM === "alkaline" ? "alkaline" : "nimh";
   window.__frameRechargeablesInstalled = true;
+  window.__frameRechargeablesScriptId = SCRIPT_ID;
 
   const LOG = "[frame-rechargeables-ui]";
+  const instanceId = Symbol("frame-rechargeables");
+  let disposed = false;
+  let installRetryTimer = null;
+  let notifRetryTimer = null;
   let wpReq = null;
   let ReactMod = null;
   let DropdownItemComp = null;
@@ -46,16 +64,45 @@
   let installed = false;
   let perfObs = null;
   let activeUpdateNotifTag = null;
-  let modalOpen = false;
 
   const patchedJsxMods = new WeakSet();
+  const patchedEntries = [];
   const checkedFns = new WeakSet();
   const wrappedMap = new WeakMap();
   const knownEsmUrls = new Set();
   const scannedEsmUrls = new Set();
   const failedEsmCounts = new Map();
   const dropdownWaiters = new Set();
-  const updateStatusListeners = new Set();
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    if (installRetryTimer !== null) {
+      clearTimeout(installRetryTimer);
+      installRetryTimer = null;
+    }
+    if (notifRetryTimer !== null) {
+      clearTimeout(notifRetryTimer);
+      notifRetryTimer = null;
+    }
+    disconnectPerfObserver();
+    dropdownWaiters.clear();
+    for (let i = patchedEntries.length - 1; i >= 0; i--) {
+      const entry = patchedEntries[i];
+      try {
+        if (entry.mod[entry.key] === entry.wrapper) {
+          setModuleProp(entry.mod, entry.key, entry.original);
+        }
+      } catch (_) {}
+    }
+    patchedEntries.length = 0;
+    if (window.__frameRechargeablesDispose === dispose) {
+      window.__frameRechargeablesInstalled = false;
+      delete window.__frameRechargeablesScriptId;
+      delete window.__frameRechargeablesDispose;
+    }
+  }
+  window.__frameRechargeablesDispose = dispose;
 
   function disconnectPerfObserver() {
     if (perfObs) {
@@ -101,6 +148,7 @@
     }
     if (typeof PerformanceObserver === "function") {
       perfObs = new PerformanceObserver(function (list) {
+        if (disposed) return;
         let added = false;
         for (const entry of list.getEntries()) {
           if (recordEsmUrl(entry && entry.name)) {
@@ -252,7 +300,7 @@
   }
 
   function patchJsxRuntime(jsxMod) {
-    if (!isJsxRuntimeObject(jsxMod)) return false;
+    if (disposed || !isJsxRuntimeObject(jsxMod)) return false;
     if (patchedJsxMods.has(jsxMod)) {
       jsxHooked = true;
       return true;
@@ -260,24 +308,33 @@
 
     const origJsx = jsxMod.jsx;
     const origJsxs = jsxMod.jsxs;
-    if (origJsx && origJsx.__frameRechargeablesPatched) {
+    if (origJsx && origJsx.__frameRechargeablesInstance === instanceId) {
       patchedJsxMods.add(jsxMod);
       jsxHooked = true;
       return true;
     }
 
     function patchedJsx(type, props, ...rest) {
+      if (disposed) return origJsx(type, props, ...rest);
       return origJsx(maybeWrapType(type), props, ...rest);
     }
-    patchedJsx.__frameRechargeablesPatched = true;
+    patchedJsx.__frameRechargeablesInstance = instanceId;
 
     let ok = setModuleProp(jsxMod, "jsx", patchedJsx);
+    if (ok) {
+      patchedEntries.push({ mod: jsxMod, key: "jsx", wrapper: patchedJsx, original: origJsx });
+    }
     if (typeof origJsxs === "function") {
       function patchedJsxs(type, props, ...rest) {
+        if (disposed) return origJsxs(type, props, ...rest);
         return origJsxs(maybeWrapType(type), props, ...rest);
       }
-      patchedJsxs.__frameRechargeablesPatched = true;
-      ok = setModuleProp(jsxMod, "jsxs", patchedJsxs) && ok;
+      patchedJsxs.__frameRechargeablesInstance = instanceId;
+      const jsxsOk = setModuleProp(jsxMod, "jsxs", patchedJsxs);
+      if (jsxsOk) {
+        patchedEntries.push({ mod: jsxMod, key: "jsxs", wrapper: patchedJsxs, original: origJsxs });
+      }
+      ok = jsxsOk && ok;
     }
 
     if (ok) {
@@ -371,9 +428,11 @@
   }
 
   async function scanEsmModules(wantDropdownOnly) {
+    if (disposed) return false;
     const urls = collectEsmUrls();
 
     for (const url of urls) {
+      if (disposed) return false;
       if (wantDropdownOnly ? DropdownItemComp : (ReactMod && jsxHooked)) break;
       if (scannedEsmUrls.has(url)) continue;
 
@@ -388,6 +447,7 @@
         }
         continue;
       }
+      if (disposed) return false;
       if (!mod || typeof mod !== "object") {
         scannedEsmUrls.add(url);
         continue;
@@ -465,6 +525,7 @@
   }
 
   function triggerEsmScan(wantDropdownOnly) {
+    if (disposed) return Promise.resolve(false);
     if (esmScanPromise) {
       esmScanPending = true;
       if (!wantDropdownOnly) {
@@ -474,7 +535,7 @@
     }
     esmScanPromise = scanEsmModules(wantDropdownOnly).finally(function () {
       esmScanPromise = null;
-      if (esmScanPending) {
+      if (!disposed && esmScanPending) {
         const nextDropdownOnly = esmScanPendingDropdownOnly;
         esmScanPending = false;
         esmScanPendingDropdownOnly = true;
@@ -770,15 +831,15 @@
           setPhase("error");
         }
       };
-      updateStatusListeners.add(onStatus);
+      window.__frameRechargeablesUpdateStatusListeners.add(onStatus);
       return function () {
-        updateStatusListeners.delete(onStatus);
+        window.__frameRechargeablesUpdateStatusListeners.delete(onStatus);
       };
     }, [closeModal, info.latestTag]);
 
     ReactMod.useEffect(function () {
       return function () {
-        modalOpen = false;
+        window.__frameRechargeablesModalOpen = false;
       };
     }, []);
 
@@ -842,14 +903,16 @@
   }
 
   function openUpdateModal(info, ev) {
-    if (modalOpen || !ReactMod) return;
-    modalOpen = true;
+    if (disposed || window.__frameRechargeablesModalOpen || !ReactMod) return;
+    window.__frameRechargeablesModalOpen = true;
     const ownerWindow = getModalOwnerWindow(ev);
     findModalApisAsync()
       .then(function (ok) {
-        if (!ok || !ConfirmModalComp || !ShowModalFn) {
-          modalOpen = false;
-          console.warn(LOG, "Native ConfirmModal/showModal not found");
+        if (disposed || !ok || !ConfirmModalComp || !ShowModalFn) {
+          window.__frameRechargeablesModalOpen = false;
+          if (!disposed) {
+            console.warn(LOG, "Native ConfirmModal/showModal not found");
+          }
           return;
         }
         const modalEl = ReactMod.createElement(UpdateConfirmModal, {
@@ -860,13 +923,13 @@
             strTitle: "Update frame-rechargeables?",
             bNeverPopOut: true,
             fnOnClose: function () {
-              modalOpen = false;
+              window.__frameRechargeablesModalOpen = false;
             },
           })
         );
       })
       .catch(function (err) {
-        modalOpen = false;
+        window.__frameRechargeablesModalOpen = false;
         console.error(LOG, "Failed to open update modal:", err);
       });
   }
@@ -973,11 +1036,30 @@
     };
   }
 
+  function resolveSystemUpdateType(store) {
+    try {
+      const proto = Object.getPrototypeOf(store);
+      const fn = proto && proto.TestSystemUpdate;
+      if (typeof fn === "function") {
+        const src = Function.prototype.toString.call(fn);
+        const m = /\.OnNotification\([^,]+,\s*(\d+)\s*,/.exec(src);
+        if (m) {
+          const n = Number(m[1]);
+          if (Number.isInteger(n) && n > 0) return n;
+        }
+      }
+    } catch (_) {}
+    return 7;
+  }
+
   function dispatchUpdateNotification(info, retriesLeft) {
+    if (disposed) return;
     const store = window.NotificationStore;
     if (!installed || !store || typeof store.ProcessNotification !== "function") {
       if (retriesLeft > 0) {
-        setTimeout(function () {
+        if (notifRetryTimer !== null) clearTimeout(notifRetryTimer);
+        notifRetryTimer = setTimeout(function () {
+          notifRetryTimer = null;
           dispatchUpdateNotification(info, retriesLeft - 1);
         }, 500);
       } else {
@@ -1000,7 +1082,7 @@
       const notif = {
         notificationID: nextId,
         rtCreated: Math.floor(Date.now() / 1000),
-        eType: 7,
+        eType: resolveSystemUpdateType(store),
         nToastDurationMS: 8000,
         eSource: 1,
         bNewIndicator: true,
@@ -1016,6 +1098,7 @@
         sound: 6,
         playSound: true,
         eFeature: 0,
+        bEnableInReducedUI: true,
         toastDurationMS: 8000,
         fnTray: function (n, tray) {
           tray.unshift({ eType: n.eType, notifications: [n] });
@@ -1030,7 +1113,7 @@
   }
 
   window.__frameRechargeablesNotifyUpdate = function (latestTag, currentVersion, isPrerelease) {
-    if (typeof latestTag !== "string" || !latestTag) return;
+    if (disposed || typeof latestTag !== "string" || !latestTag) return;
     const label = isPrerelease ? latestTag + " (pre-release)" : latestTag;
     const info = {
       latestTag: latestTag,
@@ -1044,7 +1127,7 @@
   };
 
   window.__frameRechargeablesOnUpdateStatus = function (status, message) {
-    for (const fn of updateStatusListeners) {
+    for (const fn of window.__frameRechargeablesUpdateStatusListeners) {
       try {
         fn(status, message);
       } catch (_) {}
@@ -1092,6 +1175,7 @@
   }
 
   async function attemptInstall() {
+    if (disposed) return false;
     if (installed) return true;
     if (tryWebpackHook()) {
       installed = true;
@@ -1099,6 +1183,7 @@
       return true;
     }
     if (await triggerEsmScan(false)) {
+      if (disposed) return false;
       installed = true;
       maybeDisconnectPerfObserver();
       return true;
@@ -1108,27 +1193,33 @@
 
   let attempts = 0;
   function scheduleInstallAttempt() {
+    if (disposed) return;
     attemptInstall()
       .then(function (ok) {
-        if (ok) return;
+        if (disposed || ok) return;
         attempts++;
         if (attempts > 120) {
-          disconnectPerfObserver();
-          window.__frameRechargeablesInstalled = false;
+          dispose();
           console.warn(LOG, "Timed out waiting for SteamUI React/jsx-runtime");
           return;
         }
-        setTimeout(scheduleInstallAttempt, 500);
+        installRetryTimer = setTimeout(function () {
+          installRetryTimer = null;
+          scheduleInstallAttempt();
+        }, 500);
       })
       .catch(function (err) {
+        if (disposed) return;
         console.error(LOG, "Install attempt failed:", err);
         attempts++;
         if (attempts > 120) {
-          disconnectPerfObserver();
-          window.__frameRechargeablesInstalled = false;
+          dispose();
           return;
         }
-        setTimeout(scheduleInstallAttempt, 500);
+        installRetryTimer = setTimeout(function () {
+          installRetryTimer = null;
+          scheduleInstallAttempt();
+        }, 500);
       });
   }
   scheduleInstallAttempt();
