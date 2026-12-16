@@ -123,8 +123,6 @@ jobs:
             dist/SHA256SUMS.txt
             install.sh
             uninstall.sh
-            install.sh
-            uninstall.sh
             --title "${GITHUB_REF_NAME}"
             --notes-file /tmp/release-notes.md
           )
@@ -149,8 +147,10 @@ jobs:
           git checkout -f -B main origin/main
           CUR_VER="$(sed -n -E 's/^version = "([^"]+)"/\1/p' ui/Cargo.toml | head -n 1)"
           if [ -n "$CUR_VER" ] && [ "$CUR_VER" != "$VER" ]; then
-            HIGHEST="$(printf '%s\n%s\n' "$CUR_VER" "$VER" | sort -V | tail -n 1)"
-            if [ "$HIGHEST" != "$VER" ]; then
+            CUR_SORT="$(printf '%s' "$CUR_VER" | tr '-' '~')"
+            VER_SORT="$(printf '%s' "$VER" | tr '-' '~')"
+            HIGHEST="$(printf '%s\n%s\n' "$CUR_SORT" "$VER_SORT" | sort -V | tail -n 1)"
+            if [ "$HIGHEST" != "$VER_SORT" ]; then
               echo "main is already at newer version ${CUR_VER} (> ${VER}); skipping downgrade"
               exit 0
             fi

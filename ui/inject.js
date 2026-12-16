@@ -957,6 +957,7 @@
     window.__frameRechargeablesModalOpen = true;
     window.__frameRechargeablesModalMounted = false;
     const ownerWindow = getModalOwnerWindow(ev);
+    let mountGuard = null;
     findModalApisAsync()
       .then(function (ok) {
         if (disposed || !ok || !ConfirmModalComp || !ShowModalFn) {
@@ -969,7 +970,8 @@
         const modalEl = ReactMod.createElement(UpdateConfirmModal, {
           info: info,
         });
-        const mountGuard = setTimeout(function () {
+        mountGuard = setTimeout(function () {
+          mountGuard = null;
           if (!window.__frameRechargeablesModalMounted) {
             window.__frameRechargeablesModalOpen = false;
           }
@@ -979,7 +981,10 @@
             strTitle: "Update frame-rechargeables?",
             bNeverPopOut: true,
             fnOnClose: function () {
-              clearTimeout(mountGuard);
+              if (mountGuard !== null) {
+                clearTimeout(mountGuard);
+                mountGuard = null;
+              }
               window.__frameRechargeablesModalOpen = false;
               window.__frameRechargeablesModalMounted = false;
             },
@@ -987,6 +992,10 @@
         );
       })
       .catch(function (err) {
+        if (mountGuard !== null) {
+          clearTimeout(mountGuard);
+          mountGuard = null;
+        }
         window.__frameRechargeablesModalOpen = false;
         window.__frameRechargeablesModalMounted = false;
         console.error(LOG, "Failed to open update modal:", err);
