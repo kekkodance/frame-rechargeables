@@ -148,9 +148,7 @@ static void *(*g_real_dlsym)(void *, const char *) = NULL;
 static void *(*g_real_factory)(const char *, int *) = NULL;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_replay_done = PTHREAD_COND_INITIALIZER;
-static bool g_cleaning_up = false;
-static int  g_replay_in_flight = 0;
+static bool g_replay_needed = false;
 static BatteryChemistry g_chemistry = CHEM_NIMH;
 static char g_config_dir[512];
 static char g_config_path[576];
@@ -379,8 +377,7 @@ static void replay_all_frame_controllers(void) {
     pthread_mutex_lock(&g_lock);
     real_props = __atomic_load_n(&g_wrapped_props.real, __ATOMIC_ACQUIRE);
     BatteryChemistry chem = g_chemistry;
-    if (!g_cleaning_up && real_props) {
-        g_replay_in_flight++;
+    if (real_props) {
         for (int i = 0; i < g_container_count; i++) {
             if (g_containers[i].kind == DEV_FRAME_CTRL && g_containers[i].has_battery) {
                 pending[pending_count].container = g_containers[i].container;
@@ -390,8 +387,6 @@ static void replay_all_frame_controllers(void) {
                 pending_count++;
             }
         }
-    } else {
-        real_props = NULL;
     }
     pthread_mutex_unlock(&g_lock);
 
@@ -410,13 +405,6 @@ static void replay_all_frame_controllers(void) {
         w.unTag = k_unFloatPropertyTag;
         real_props->vtable->WritePropertyBatch(real_props, pending[i].container, &w, 1);
     }
-
-    pthread_mutex_lock(&g_lock);
-    g_replay_in_flight--;
-    if (g_replay_in_flight == 0) {
-        pthread_cond_broadcast(&g_replay_done);
-    }
-    pthread_mutex_unlock(&g_lock);
 }
 
 static void sync_chemistry_from_disk(void) {
@@ -432,7 +420,7 @@ static void sync_chemistry_from_disk(void) {
     if (changed) {
         fprintf(stderr, "[frame-rechargeables] Battery chemistry switched to: %s\n",
                 next == CHEM_NIMH ? "nimh" : "alkaline");
-        replay_all_frame_controllers();
+        __atomic_store_n(&g_replay_needed, true, __ATOMIC_RELEASE);
     }
 }
 
@@ -676,8 +664,8 @@ static IVRDriverContextVTable g_ctx_vtable = {
 
 static EVRInitError provider_Init(void *self, void *pDriverContext) {
     IServerTrackedDeviceProviderObj *real = __atomic_load_n(&((WrappedProvider *)self)->real, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_replay_needed, false, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_lock);
-    g_cleaning_up = false;
     g_wrapped_context.vtable = &g_ctx_vtable;
     __atomic_store_n(&g_wrapped_context.real, (IVRDriverContextObj *)pDriverContext, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_lock);
@@ -685,15 +673,7 @@ static EVRInitError provider_Init(void *self, void *pDriverContext) {
 }
 
 static void provider_Cleanup(void *self) {
-    /* Stop new replays and wait for any in-flight replay BEFORE calling real Cleanup(),
-     * keeping g_wrapped_props.real valid in case driver_cv.so accesses IVRProperties_001
-     * during its own teardown. */
-    pthread_mutex_lock(&g_lock);
-    g_cleaning_up = true;
-    while (g_replay_in_flight > 0) {
-        pthread_cond_wait(&g_replay_done, &g_lock);
-    }
-    pthread_mutex_unlock(&g_lock);
+    __atomic_store_n(&g_replay_needed, false, __ATOMIC_RELEASE);
 
     IServerTrackedDeviceProviderObj *real = __atomic_load_n(&((WrappedProvider *)self)->real, __ATOMIC_ACQUIRE);
     if (real) {
@@ -714,7 +694,12 @@ static const char *const *provider_GetInterfaceVersions(void *self) {
 
 static void provider_RunFrame(void *self) {
     IServerTrackedDeviceProviderObj *real = __atomic_load_n(&((WrappedProvider *)self)->real, __ATOMIC_ACQUIRE);
-    real->vtable->RunFrame(real);
+    if (real) {
+        real->vtable->RunFrame(real);
+    }
+    if (__atomic_exchange_n(&g_replay_needed, false, __ATOMIC_ACQ_REL)) {
+        replay_all_frame_controllers();
+    }
 }
 
 static bool provider_ShouldBlockStandbyMode(void *self) {
@@ -787,8 +772,8 @@ static void frame_rechargeables_init(void) {
 #define MAX_RTLD_NEXT_CANDIDATES 256
 
 typedef struct {
-    uintptr_t base;
-    char      name[256];
+    uintptr_t   base;
+    const char *name;
 } PhdrCandidate;
 
 typedef struct {
@@ -801,6 +786,12 @@ typedef struct {
     size_t         cap;
 } RtldNextWalk;
 
+typedef struct {
+    uintptr_t caller_addr;
+    uintptr_t sym_addr;
+    bool      sym_before_caller;
+} PhdrOrderCheck;
+
 static bool addr_in_phdr(const struct dl_phdr_info *info, uintptr_t addr) {
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
@@ -812,6 +803,19 @@ static bool addr_in_phdr(const struct dl_phdr_info *info, uintptr_t addr) {
         }
     }
     return false;
+}
+
+static int check_sym_before_caller_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    PhdrOrderCheck *oc = (PhdrOrderCheck *)data;
+    if (addr_in_phdr(info, oc->caller_addr)) {
+        return 1;
+    }
+    if (addr_in_phdr(info, oc->sym_addr)) {
+        oc->sym_before_caller = true;
+        return 1;
+    }
+    return 0;
 }
 
 static int collect_after_caller_cb(struct dl_phdr_info *info, size_t size, void *data) {
@@ -836,7 +840,7 @@ static int collect_after_caller_cb(struct dl_phdr_info *info, size_t size, void 
     }
 
     w->items[w->count].base = (uintptr_t)info->dlpi_addr;
-    snprintf(w->items[w->count].name, sizeof(w->items[w->count].name), "%s", info->dlpi_name);
+    w->items[w->count].name = info->dlpi_name;
     w->count++;
     return 0;
 }
@@ -844,9 +848,8 @@ static int collect_after_caller_cb(struct dl_phdr_info *info, size_t size, void 
 __attribute__((noinline))
 static void *resolve_after_caller_slow(void *caller, const char *symbol,
                                        void *(*real_dlsym)(void *, const char *)) {
-    /* Stack-allocated snapshot (no malloc/realloc while dl_iterate_phdr holds
-     * glibc's loader lock). Only used when real_dlsym(RTLD_NEXT, symbol)
-     * resolved back into the caller itself (another preload hook chaining). */
+    /* Lightweight stack snapshot (4 KiB, no malloc while dl_iterate_phdr holds
+     * glibc's loader lock). */
     PhdrCandidate items[MAX_RTLD_NEXT_CANDIDATES];
     RtldNextWalk walk;
     memset(&walk, 0, sizeof(walk));
@@ -877,11 +880,13 @@ static void *resolve_after_caller_slow(void *caller, const char *symbol,
 
 static void *resolve_rtld_next_from_caller(void *caller, const char *symbol,
                                            void *(*real_dlsym)(void *, const char *)) {
-    /* Fast path: libframe_rechargeables.so sits in LD_PRELOAD ahead of libc and
-     * all dlopen()'d modules, so real_dlsym(RTLD_NEXT, symbol) searches glibc's
-     * genuine global scope (skipping RTLD_LOCAL plugins and finding libc for
-     * dlopen()'d callers) with zero allocations. Only fall back if the result
-     * lands back inside the caller itself (another preload hook chaining). */
+    /* Fast path: libframe_rechargeables.so sits first in LD_PRELOAD, so
+     * real_dlsym(RTLD_NEXT, symbol) searches glibc's genuine global scope.
+     * If the resolved symbol lives in the caller itself or in a library loaded
+     * before the caller (e.g. LD_PRELOAD="ours:libA:libB" where libB calls
+     * RTLD_NEXT), search libraries after the caller first; if none match and
+     * the fast-path symbol was not the caller itself (e.g. a dlopen()'d plugin
+     * looking up libc), fall back to that global-scope symbol. */
     void *sym = real_dlsym(RTLD_NEXT, symbol);
     if (!sym) {
         return NULL;
@@ -889,10 +894,26 @@ static void *resolve_rtld_next_from_caller(void *caller, const char *symbol,
 
     Dl_info caller_info;
     Dl_info sym_info;
-    if (dladdr(caller, &caller_info) &&
-        dladdr(sym, &sym_info) &&
-        caller_info.dli_fbase == sym_info.dli_fbase) {
+    if (!dladdr(caller, &caller_info) || !dladdr(sym, &sym_info)) {
+        return sym;
+    }
+
+    if (caller_info.dli_fbase == sym_info.dli_fbase) {
         return resolve_after_caller_slow(caller, symbol, real_dlsym);
+    }
+
+    PhdrOrderCheck oc;
+    oc.caller_addr = (uintptr_t)caller;
+    oc.sym_addr = (uintptr_t)sym;
+    oc.sym_before_caller = false;
+    dl_iterate_phdr(check_sym_before_caller_cb, &oc);
+
+    if (oc.sym_before_caller) {
+        void *after = resolve_after_caller_slow(caller, symbol, real_dlsym);
+        if (after) {
+            return after;
+        }
+        (void)dlerror();
     }
     return sym;
 }

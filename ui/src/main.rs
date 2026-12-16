@@ -27,7 +27,9 @@ const CDP_HOST: &str = "127.0.0.1";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(15);
 const UPDATE_RETRY_DELAY: Duration = Duration::from_secs(60);
+const UPDATE_RETRY_MAX_DELAY: Duration = Duration::from_secs(3600);
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+const UPDATE_SLEEP_GRANULARITY: Duration = Duration::from_secs(15 * 60);
 
 fn log(msg: &str) {
     println!("[frame-rechargeables-ui] {}", msg);
@@ -252,7 +254,8 @@ const MAX_WS_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 const MAX_HTTP_RESPONSE_LEN: u64 = 4 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 128;
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-const WS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const WS_POLL_IDLE_INTERVAL: Duration = Duration::from_secs(5);
+const WS_POLL_UPDATING_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq)]
 enum Json {
@@ -710,6 +713,7 @@ struct WebSocket {
     awaiting_pong: bool,
     last_rx: Instant,
     last_ping: Instant,
+    read_timeout: Duration,
 }
 
 impl WebSocket {
@@ -790,7 +794,7 @@ impl WebSocket {
         }
 
         let leftover = resp[hdr_end..].to_vec();
-        stream.set_read_timeout(Some(WS_POLL_INTERVAL))?;
+        stream.set_read_timeout(Some(WS_POLL_IDLE_INTERVAL))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         let now = Instant::now();
         Ok(Self {
@@ -799,7 +803,16 @@ impl WebSocket {
             awaiting_pong: false,
             last_rx: now,
             last_ping: now,
+            read_timeout: WS_POLL_IDLE_INTERVAL,
         })
+    }
+
+    fn set_poll_interval(&mut self, dur: Duration) -> io::Result<()> {
+        if self.read_timeout != dur {
+            self.stream.set_read_timeout(Some(dur))?;
+            self.read_timeout = dur;
+        }
+        Ok(())
     }
 
     fn read_exact_buf(&mut self, n: usize) -> io::Result<Vec<u8>> {
@@ -1293,6 +1306,23 @@ fn check_for_update() -> Result<Option<AvailableUpdate>, String> {
     }
 }
 
+fn sleep_wall_clock(target: Duration) {
+    let wall_start = SystemTime::now();
+    let mono_start = Instant::now();
+    loop {
+        let wall_elapsed = SystemTime::now()
+            .duration_since(wall_start)
+            .unwrap_or(Duration::ZERO);
+        let mono_elapsed = mono_start.elapsed();
+        let elapsed = wall_elapsed.max(mono_elapsed);
+        if elapsed >= target {
+            break;
+        }
+        let remaining = target - elapsed;
+        thread::sleep(remaining.min(UPDATE_SLEEP_GRANULARITY));
+    }
+}
+
 fn spawn_update_checker(state: Arc<SharedUpdateState>) {
     if env::var("FRAME_RECHARGEABLES_NO_UPDATE_CHECK").as_deref() == Ok("1") {
         return;
@@ -1304,7 +1334,7 @@ fn spawn_update_checker(state: Arc<SharedUpdateState>) {
         if !is_test {
             thread::sleep(UPDATE_INITIAL_DELAY);
         }
-        let mut retried_boot = false;
+        let mut retry_delay = UPDATE_RETRY_DELAY;
         loop {
             match check_for_update() {
                 Ok(Some(upd)) => {
@@ -1317,21 +1347,21 @@ fn spawn_update_checker(state: Arc<SharedUpdateState>) {
                     if let Ok(mut guard) = state.available.lock() {
                         *guard = Some(upd);
                     }
-                    retried_boot = true;
-                    thread::sleep(UPDATE_CHECK_INTERVAL);
+                    retry_delay = UPDATE_RETRY_DELAY;
+                    sleep_wall_clock(UPDATE_CHECK_INTERVAL);
                 }
                 Ok(None) => {
-                    retried_boot = true;
-                    thread::sleep(UPDATE_CHECK_INTERVAL);
+                    retry_delay = UPDATE_RETRY_DELAY;
+                    sleep_wall_clock(UPDATE_CHECK_INTERVAL);
                 }
                 Err(e) => {
-                    log(&format!("Update check failed: {}", e));
-                    if !retried_boot {
-                        retried_boot = true;
-                        thread::sleep(UPDATE_RETRY_DELAY);
-                    } else {
-                        thread::sleep(UPDATE_CHECK_INTERVAL);
-                    }
+                    log(&format!(
+                        "Update check failed (retrying in {}s): {}",
+                        retry_delay.as_secs(),
+                        e
+                    ));
+                    sleep_wall_clock(retry_delay);
+                    retry_delay = (retry_delay * 2).min(UPDATE_RETRY_MAX_DELAY);
                 }
             }
         }
@@ -1621,8 +1651,15 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
             }
         }
 
+        let poll_interval = if update_state.updating.load(Ordering::Relaxed) {
+            WS_POLL_UPDATING_INTERVAL
+        } else {
+            WS_POLL_IDLE_INTERVAL
+        };
+        ws.set_poll_interval(poll_interval)?;
+
         let maybe_raw = ws.recv_text_or_tick()?;
-        if last_config_poll.elapsed() >= WS_POLL_INTERVAL {
+        if last_config_poll.elapsed() >= WS_POLL_IDLE_INTERVAL {
             last_config_poll = Instant::now();
             let mtime = config_mtime();
             if mtime != last_mtime {

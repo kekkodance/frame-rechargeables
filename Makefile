@@ -53,7 +53,16 @@ test:
 		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libplugin.so" "$$tmp_dir/plugin.c" -ldl && \
 		printf '#include <assert.h>\n#include <dlfcn.h>\n#include <stdlib.h>\nint main(int c,char **v){assert(c==2);void *h=dlopen(v[1],RTLD_LAZY|RTLD_LOCAL);assert(h);void *(*fn)(void)=(void *(*)(void))dlsym(h,"lookup_malloc");assert(fn);void *(*m)(size_t)=(void *(*)(size_t))fn();assert(m);void *p=m(16);assert(p);free(p);dlclose(h);return 0;}\n' > "$$tmp_dir/rtld_test.c" && \
 		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/rtld_test" "$$tmp_dir/rtld_test.c" -ldl && \
-		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/rtld_test" "$$tmp_dir/libplugin.so"
+		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/rtld_test" "$$tmp_dir/libplugin.so" && \
+		printf 'int target_fn(void){return 100;}\n' > "$$tmp_dir/base.c" && \
+		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libbase.so" "$$tmp_dir/base.c" && \
+		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nint target_fn(void){int (*next)(void)=(int (*)(void))dlsym(RTLD_NEXT,"target_fn");return next?next()+10:-1;}\n' > "$$tmp_dir/hook_a.c" && \
+		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libhook_a.so" "$$tmp_dir/hook_a.c" -ldl && \
+		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nint target_fn(void){int (*next)(void)=(int (*)(void))dlsym(RTLD_NEXT,"target_fn");return next?next()+1:-2;}\n' > "$$tmp_dir/hook_b.c" && \
+		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libhook_b.so" "$$tmp_dir/hook_b.c" -ldl && \
+		printf '#include <assert.h>\nint target_fn(void);\nint main(void){assert(target_fn()==111);return 0;}\n' > "$$tmp_dir/chain_test.c" && \
+		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/chain_test" "$$tmp_dir/chain_test.c" -L"$$tmp_dir" -lbase -Wl,-rpath,"$$tmp_dir" && \
+		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so:$$tmp_dir/libhook_a.so:$$tmp_dir/libhook_b.so" "$$tmp_dir/chain_test"
 	cd ui && cargo clippy --all-targets -- -D warnings
 	cd ui && cargo test
 

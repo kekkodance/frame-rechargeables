@@ -819,7 +819,8 @@
           updatingRef.current = true;
           setPhase("installing");
         } else if (status === "complete") {
-          if (updatingRef.current || msg === info.latestTag) {
+          if (msg === info.latestTag) {
+            updatingRef.current = false;
             removeOurUpdateFromTray();
             if (typeof closeModal === "function") {
               closeModal();
@@ -836,6 +837,18 @@
         window.__frameRechargeablesUpdateStatusListeners.delete(onStatus);
       };
     }, [closeModal, info.latestTag]);
+
+    ReactMod.useEffect(function () {
+      if (phase !== "updating" && phase !== "installing") return;
+      const timer = setTimeout(function () {
+        updatingRef.current = false;
+        setErrorMsg("Update timed out. Try again or run install.sh from Konsole.");
+        setPhase("error");
+      }, 90000);
+      return function () {
+        clearTimeout(timer);
+      };
+    }, [phase]);
 
     ReactMod.useEffect(function () {
       return function () {

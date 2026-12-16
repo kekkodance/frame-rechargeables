@@ -49,6 +49,26 @@ die() {
     exit 1
 }
 
+if [ "$(id -u)" -eq 0 ]; then
+    die "Do not run as root or with sudo; run as your regular user."
+fi
+
+wait_for_steamvr_health_window() {
+    tracker="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/steamvr-short-session-tracker"
+    if [ -f "$tracker" ]; then
+        now="$(date +%s 2>/dev/null || printf '0')"
+        mtime="$(date +%s -r "$tracker" 2>/dev/null || printf '0')"
+        if [ "$now" -gt 0 ] && [ "$mtime" -gt 0 ]; then
+            age=$((now - mtime))
+            if [ "$age" -ge 0 ] && [ "$age" -lt 11 ]; then
+                wait_sec=$((11 - age))
+                log "Waiting ${wait_sec}s before restarting SteamVR (health-check guard)..."
+                sleep "$wait_sec"
+            fi
+        fi
+    fi
+}
+
 systemctl_user() {
     USER_RUNTIME_DIR="/run/user/$(id -u)"
     USER_BUS_ADDR="unix:path=${USER_RUNTIME_DIR}/bus"
@@ -89,9 +109,9 @@ download_file() {
     url="$1"
     dst="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" -o "$dst"
+        curl -fsSL --connect-timeout 15 --max-time 60 "$url" -o "$dst"
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$dst" "$url"
+        wget -q --timeout=15 --tries=2 -O "$dst" "$url"
     else
         die "Neither curl nor wget was found."
     fi
@@ -101,12 +121,12 @@ resolve_latest_version() {
     latest_url="https://github.com/${REPO}/releases/latest"
     resolved=""
     if command -v curl >/dev/null 2>&1; then
-        eff="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
+        eff="$(curl -fsSLI --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
         case "$eff" in
             */releases/tag/*) resolved="${eff##*/}" ;;
         esac
     elif command -v wget >/dev/null 2>&1; then
-        resolved="$(wget --spider -S "$latest_url" 2>&1 \
+        resolved="$(wget --spider --timeout=15 --tries=2 -S "$latest_url" 2>&1 \
             | sed -n 's/^[[:space:]]*[Ll]ocation:.*\/releases\/tag\/\([^[:space:]]*\).*/\1/p' \
             | tr -d '\r' | head -n 1 || true)"
     fi
@@ -219,8 +239,9 @@ if [ "$DOWNLOADED_SO" = "1" ] || [ "$DOWNLOADED_UI" = "1" ] || [ "$DOWNLOADED_UN
             grep -E '[[:space:]]frame-rechargeables-ui$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
                 || die "Missing frame-rechargeables-ui entry in SHA256SUMS.txt."
         fi
-        if [ "$DOWNLOADED_UNINSTALL" = "1" ] && grep -qE '[[:space:]]uninstall\.sh$' "${TMP_DIR}/SHA256SUMS.txt"; then
-            grep -E '[[:space:]]uninstall\.sh$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256"
+        if [ "$DOWNLOADED_UNINSTALL" = "1" ]; then
+            grep -E '[[:space:]]uninstall\.sh$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
+                || die "Missing uninstall.sh entry in SHA256SUMS.txt."
         fi
         if [ -s "${TMP_DIR}/verify.sha256" ]; then
             (cd "$TMP_DIR" && sha256sum -c verify.sha256 >/dev/null) \
@@ -235,10 +256,7 @@ if [ "$DOWNLOADED_SO" = "0" ] && [ "$DOWNLOADED_UI" = "0" ] && [ "$VERSION" = "l
     VERSION="local"
 fi
 
-# Stop any running UI daemon before replacing binaries (avoids ETXTBSY on upgrades)
-systemctl_user stop frame-rechargeables-ui.service 2>/dev/null || true
-
-# Atomic install into INSTALL_DIR (same-filesystem rename)
+# Atomic install into INSTALL_DIR (same-filesystem rename, safe while running)
 atomic_install "${TMP_DIR}/libframe_rechargeables.so" "${INSTALL_DIR}/libframe_rechargeables.so"
 atomic_install "${TMP_DIR}/frame-rechargeables-ui" "${INSTALL_DIR}/frame-rechargeables-ui"
 if [ -s "${TMP_DIR}/uninstall.sh" ]; then
@@ -272,6 +290,7 @@ if [ -n "$RAW_ENV" ]; then
         IFS=': '
         for item in $PRELOAD_VAL; do
             case "$item" in
+                *'$'*) ;;
                 /*) [ -f "$item" ] || continue ;;
             esac
             if [ -n "$item" ] && [ "$item" != "$OUR_SO" ]; then
@@ -325,12 +344,14 @@ if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
     if [ "${FRAME_RECHARGEABLES_NO_RESTART:-0}" = "1" ]; then
         log "Skipping SteamVR restart (FRAME_RECHARGEABLES_NO_RESTART=1)."
     elif [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" = "1" ] || ! ( : </dev/tty ) 2>/dev/null; then
+        wait_for_steamvr_health_window
         log "Restarting steamvr.service..."
         systemctl_user restart steamvr.service || true
     else
         trap 'printf "\n"; log "Skipped SteamVR restart. Reboot or restart SteamVR later to apply."; cleanup; exit 0' INT
         printf '%sPress Enter to restart SteamVR now (or Ctrl+C to do it later)...%s ' "${C_YELLOW}${C_BOLD}" "$C_RESET"
         if read -r _ </dev/tty; then
+            wait_for_steamvr_health_window
             log "Restarting steamvr.service..."
             systemctl_user restart steamvr.service || true
         else

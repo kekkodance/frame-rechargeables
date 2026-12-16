@@ -233,12 +233,16 @@ static void test_openvr_lifecycle(void) {
     assert(fabsf(g_mock_last_written - 0.50f) < 1e-6f);
     assert(fabsf(raw_pct - 0.375f) < 1e-6f); /* caller buffer must not be mutated */
 
-    /* Switch to alkaline and replay */
+    /* Switch to alkaline and drain replay on the driver RunFrame thread */
     g_chemistry = CHEM_ALKALINE;
-    replay_all_frame_controllers();
+    __atomic_store_n(&g_replay_needed, true, __ATOMIC_RELEASE);
+    prov->vtable->RunFrame(prov);
     assert(g_mock_write_count == 2);
     assert(g_mock_last_container == 101);
     assert(fabsf(g_mock_last_written - 0.375f) < 1e-6f);
+    /* Subsequent RunFrame with no chemistry change must not replay again */
+    prov->vtable->RunFrame(prov);
+    assert(g_mock_write_count == 2);
 
     /* Query unknown container via ReadPropertyBatch and verify heap batch path (unCount > 16) */
     g_chemistry = CHEM_NIMH;
