@@ -21,7 +21,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          if echo "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+([+-].+)?$'; then
+          if echo "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
             sed -i -E "0,/^version = \".*\"/s//version = \"${VER}\"/" ui/Cargo.toml
             sed -i -E "/^name = \"frame-rechargeables-ui\"$/{n;s/^version = \".*\"/version = \"${VER}\"/;}" ui/Cargo.lock
             echo "Synced ui/Cargo.toml and ui/Cargo.lock to ${VER}"
@@ -82,12 +82,12 @@ jobs:
           fi
 
           if [ -n "$PREV_TAG" ]; then
-            COMMITS="$(git log "${PREV_TAG}..${GITHUB_REF_NAME}" --no-merges --pretty=format:'- %s (%h)')"
+            COMMITS="$(git log "${PREV_TAG}..${GITHUB_REF_NAME}" --no-merges --grep='^Bump crate version to ' --invert-grep --pretty=format:'- %s (%h)')"
             if [ -z "$COMMITS" ]; then
-              COMMITS="$(git log "${PREV_TAG}..${GITHUB_REF_NAME}" --pretty=format:'- %s (%h)')"
+              COMMITS="$(git log "${PREV_TAG}..${GITHUB_REF_NAME}" --grep='^Bump crate version to ' --invert-grep --pretty=format:'- %s (%h)')"
             fi
           else
-            COMMITS="$(git log "${GITHUB_REF_NAME}" --no-merges --pretty=format:'- %s (%h)')"
+            COMMITS="$(git log "${GITHUB_REF_NAME}" --no-merges --grep='^Bump crate version to ' --invert-grep --pretty=format:'- %s (%h)')"
           fi
 
           {
@@ -120,3 +120,28 @@ jobs:
             echo "Publishing ${GITHUB_REF_NAME} as a GitHub pre-release"
           fi
           gh release create "${GITHUB_REF_NAME}" "${RELEASE_ARGS[@]}"
+
+      - name: Commit synced version back to main
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if ! echo "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?$'; then
+            exit 0
+          fi
+          git fetch origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "Tagged commit is not on main; skipping version sync commit"
+            exit 0
+          fi
+          git checkout -f -B main origin/main
+          sed -i -E "0,/^version = \".*\"/s//version = \"${VER}\"/" ui/Cargo.toml
+          sed -i -E "/^name = \"frame-rechargeables-ui\"$/{n;s/^version = \".*\"/version = \"${VER}\"/;}" ui/Cargo.lock
+          if git diff --quiet ui/Cargo.toml ui/Cargo.lock; then
+            echo "main already at version ${VER}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ui/Cargo.toml ui/Cargo.lock
+          git commit -m "Bump crate version to ${VER}"
+          git push origin HEAD:main
