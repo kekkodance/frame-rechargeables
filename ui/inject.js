@@ -40,6 +40,9 @@
   let DropdownItemComp = null;
   let SafeBoundaryComp = null;
   let esmScanPromise = null;
+  let jsxHooked = false;
+  let installed = false;
+  let perfObs = null;
 
   const patchedJsxMods = new WeakSet();
   const checkedFns = new WeakSet();
@@ -48,11 +51,24 @@
   const scannedEsmUrls = new Set();
   const dropdownWaiters = new Set();
 
+  function maybeDisconnectPerfObserver() {
+    if (installed && DropdownItemComp && perfObs) {
+      try {
+        perfObs.disconnect();
+      } catch (_) {}
+      perfObs = null;
+    }
+  }
+
   function recordEsmUrl(u) {
     const origin = window.location.origin;
     if (u && u.startsWith(origin + "/") && u.includes(".js") && !u.includes("/localization/")) {
-      knownEsmUrls.add(u);
+      if (!knownEsmUrls.has(u)) {
+        knownEsmUrls.add(u);
+        return true;
+      }
     }
+    return false;
   }
 
   try {
@@ -60,12 +76,18 @@
       performance.setResourceTimingBufferSize(2000);
     }
     if (typeof PerformanceObserver === "function") {
-      const obs = new PerformanceObserver(function (list) {
+      perfObs = new PerformanceObserver(function (list) {
+        let added = false;
         for (const entry of list.getEntries()) {
-          recordEsmUrl(entry && entry.name);
+          if (recordEsmUrl(entry && entry.name)) {
+            added = true;
+          }
+        }
+        if (added && dropdownWaiters.size > 0 && !DropdownItemComp) {
+          triggerEsmScan(true);
         }
       });
-      obs.observe({ type: "resource", buffered: true });
+      perfObs.observe({ type: "resource", buffered: true });
     }
   } catch (_) {}
 
@@ -123,6 +145,7 @@
       } catch (_) {}
     }
     dropdownWaiters.clear();
+    maybeDisconnectPerfObserver();
   }
 
   function inspectExportsForDropdown(exp) {
@@ -201,12 +224,17 @@
   }
 
   function patchJsxRuntime(jsxMod) {
-    if (!isJsxRuntimeObject(jsxMod) || patchedJsxMods.has(jsxMod)) return false;
+    if (!isJsxRuntimeObject(jsxMod)) return false;
+    if (patchedJsxMods.has(jsxMod)) {
+      jsxHooked = true;
+      return true;
+    }
 
     const origJsx = jsxMod.jsx;
     const origJsxs = jsxMod.jsxs;
     if (origJsx && origJsx.__frameRechargeablesPatched) {
       patchedJsxMods.add(jsxMod);
+      jsxHooked = true;
       return true;
     }
 
@@ -226,6 +254,7 @@
 
     if (ok) {
       patchedJsxMods.add(jsxMod);
+      jsxHooked = true;
       console.log(LOG, "Installed jsx-runtime hook (chemistry=" + window.__frameRechargeablesChemistry + ")");
     }
     return ok;
@@ -246,16 +275,15 @@
       return isReact || isJsx;
     });
 
-    let hookedAny = false;
     for (const exp of candidates) {
       if (!ReactMod && isReactObject(exp)) {
         ReactMod = exp;
       }
       if (isJsxRuntimeObject(exp)) {
-        if (patchJsxRuntime(exp)) hookedAny = true;
+        patchJsxRuntime(exp);
       }
     }
-    return !!(ReactMod && hookedAny);
+    return !!(ReactMod && jsxHooked);
   }
 
   function findDropdownItemSync() {
@@ -277,10 +305,11 @@
   }
 
   function collectEsmUrls() {
+    /* Prefer already-executed scripts/resources before lazy modulepreload hints. */
     try {
-      const nodes = document.querySelectorAll('link[rel="modulepreload"][href], script[type="module"][src]');
-      for (const node of nodes) {
-        recordEsmUrl(node.href || node.src);
+      const scripts = document.querySelectorAll('script[type="module"][src]');
+      for (const node of scripts) {
+        recordEsmUrl(node.src);
       }
     } catch (_) {}
 
@@ -291,17 +320,22 @@
       }
     } catch (_) {}
 
+    try {
+      const preloads = document.querySelectorAll('link[rel="modulepreload"][href]');
+      for (const node of preloads) {
+        recordEsmUrl(node.href);
+      }
+    } catch (_) {}
+
     return Array.from(knownEsmUrls);
   }
 
   async function scanEsmModules(wantDropdownOnly) {
     const urls = collectEsmUrls();
-    let hookedAny = false;
 
     for (const url of urls) {
-      if (wantDropdownOnly && DropdownItemComp) break;
+      if (wantDropdownOnly ? DropdownItemComp : (ReactMod && jsxHooked)) break;
       if (scannedEsmUrls.has(url)) continue;
-      scannedEsmUrls.add(url);
 
       let mod;
       try {
@@ -309,7 +343,10 @@
       } catch (_) {
         continue;
       }
-      if (!mod || typeof mod !== "object") continue;
+      if (!mod || typeof mod !== "object") {
+        scannedEsmUrls.add(url);
+        continue;
+      }
 
       if (!DropdownItemComp) {
         inspectExportsForDropdown(mod);
@@ -320,9 +357,15 @@
       try {
         keys = Object.keys(mod);
       } catch (_) {
+        scannedEsmUrls.add(url);
         continue;
       }
+      let finishedKeys = true;
       for (const k of keys) {
+        if (wantDropdownOnly ? DropdownItemComp : (ReactMod && jsxHooked)) {
+          finishedKeys = false;
+          break;
+        }
         let exp;
         try {
           exp = mod[k];
@@ -347,7 +390,7 @@
               ReactMod = cjs;
             }
             if (isJsxRuntimeObject(cjs)) {
-              if (patchJsxRuntime(cjs)) hookedAny = true;
+              patchJsxRuntime(cjs);
             }
             if (!DropdownItemComp) {
               inspectExportsForDropdown(cjs);
@@ -358,13 +401,16 @@
             ReactMod = exp;
           }
           if (isJsxRuntimeObject(exp)) {
-            if (patchJsxRuntime(exp)) hookedAny = true;
+            patchJsxRuntime(exp);
           }
         }
       }
+      if (finishedKeys || DropdownItemComp) {
+        scannedEsmUrls.add(url);
+      }
     }
 
-    return !!(ReactMod && hookedAny);
+    return !!(ReactMod && jsxHooked);
   }
 
   function triggerEsmScan(wantDropdownOnly) {
@@ -495,7 +541,9 @@
   }
 
   function maybeWrapType(type) {
-    if (typeof type !== "function") return type;
+    if (typeof type !== "function" || (type.prototype && type.prototype.isReactComponent)) {
+      return type;
+    }
     const existing = wrappedMap.get(type);
     if (existing) return existing;
     if (checkedFns.has(type)) return type;
@@ -521,15 +569,16 @@
     return type;
   }
 
-  let installed = false;
   async function attemptInstall() {
     if (installed) return true;
     if (tryWebpackHook()) {
       installed = true;
+      maybeDisconnectPerfObserver();
       return true;
     }
     if (await triggerEsmScan(false)) {
       installed = true;
+      maybeDisconnectPerfObserver();
       return true;
     }
     return false;

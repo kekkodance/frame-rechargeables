@@ -2,7 +2,7 @@ CC ?= gcc
 AARCH64_CC ?= aarch64-linux-gnu-gcc
 
 COMMON_CFLAGS := -Os -flto -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
-	-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables
+	-ffunction-sections -fdata-sections
 CFLAGS ?= $(COMMON_CFLAGS)
 AARCH64_CPU_FLAG := $(shell $(AARCH64_CC) -mcpu=cortex-a720 -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mcpu=cortex-a720 || echo -march=armv9-a)
 AARCH64_CFLAGS := $(COMMON_CFLAGS) $(AARCH64_CPU_FLAG)
@@ -32,14 +32,16 @@ aarch64-ui: | dist
 	cp ui/target/aarch64-unknown-linux-musl/release/frame-rechargeables-ui dist/frame-rechargeables-ui
 
 aarch64-zig: | dist
-	zig cc -target aarch64-linux-gnu.2.17 $(COMMON_CFLAGS) -mcpu=cortex_a720 -o dist/libframe_rechargeables.so driver/frame_rechargeables.c -shared -Wl,--as-needed -Wl,--gc-sections -Wl,--strip-all -lpthread -ldl -lm
+	zig cc -target aarch64-linux-gnu.2.17 $(COMMON_CFLAGS) -mcpu=cortex-a720 -o dist/libframe_rechargeables.so driver/frame_rechargeables.c $(LDFLAGS)
 	cd ui && cargo build --release --target aarch64-unknown-linux-musl
 	cp ui/target/aarch64-unknown-linux-musl/release/frame-rechargeables-ui dist/frame-rechargeables-ui
 
 test:
 	sh -n install.sh
 	sh -n uninstall.sh
-	$(CC) $(CFLAGS) -o /tmp/libframe_rechargeables_test.so driver/frame_rechargeables.c $(LDFLAGS) && rm -f /tmp/libframe_rechargeables_test.so
+	if command -v node >/dev/null 2>&1; then node --check ui/inject.js; fi
+	tmp_so="$$(mktemp)" && $(CC) $(CFLAGS) -o "$$tmp_so" driver/frame_rechargeables.c $(LDFLAGS) && rm -f "$$tmp_so"
+	tmp_test="$$(mktemp)" && $(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_test" driver/test_driver.c -lpthread -ldl -lm && "$$tmp_test" && rm -f "$$tmp_test"
 	cd ui && cargo clippy --all-targets -- -D warnings
 	cd ui && cargo test
 

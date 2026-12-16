@@ -8,8 +8,8 @@ STEAMVR_DROPIN_DIR="${SYSTEMD_USER_DIR}/steamvr.service.d"
 STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
 UI_SERVICE="${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service"
 
-# ANSI colors (disabled if NO_COLOR is set or output is not a terminal)
-if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ -w /dev/tty ]; }; then
+# ANSI colors (disabled if NO_COLOR is set or stdout is not a terminal)
+if [ -z "${NO_COLOR:-}" ] && [ -t 1 ]; then
     C_RESET="$(printf '\033[0m')"
     C_BOLD="$(printf '\033[1m')"
     C_GREEN="$(printf '\033[32m')"

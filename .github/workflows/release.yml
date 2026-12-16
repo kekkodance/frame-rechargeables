@@ -21,7 +21,7 @@ jobs:
           VER="${GITHUB_REF_NAME#v}"
           if echo "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+([+-].+)?$'; then
             sed -i -E "0,/^version = \".*\"/s//version = \"${VER}\"/" ui/Cargo.toml
-            sed -i -E "0,/^version = \".*\"/s//version = \"${VER}\"/" ui/Cargo.lock
+            sed -i -E "/^name = \"frame-rechargeables-ui\"$/{n;s/^version = \".*\"/version = \"${VER}\"/;}" ui/Cargo.lock
             echo "Synced ui/Cargo.toml and ui/Cargo.lock to ${VER}"
           fi
 
@@ -76,11 +76,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            dist/libframe_rechargeables.so \
-            dist/frame-rechargeables-ui \
-            dist/SHA256SUMS.txt \
-            install.sh \
-            uninstall.sh \
-            --title "${GITHUB_REF_NAME}" \
+          RELEASE_ARGS=(
+            dist/libframe_rechargeables.so
+            dist/frame-rechargeables-ui
+            dist/SHA256SUMS.txt
+            install.sh
+            uninstall.sh
+            --title "${GITHUB_REF_NAME}"
             --generate-notes
+          )
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            RELEASE_ARGS+=(--prerelease)
+            echo "Publishing ${GITHUB_REF_NAME} as a GitHub pre-release"
+          fi
+          gh release create "${GITHUB_REF_NAME}" "${RELEASE_ARGS[@]}"

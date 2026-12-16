@@ -13,8 +13,8 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/frame-rechargeables"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
 STEAMVR_DROPIN_DIR="${SYSTEMD_USER_DIR}/steamvr.service.d"
 
-# ANSI colors (disabled if NO_COLOR is set or output is not a terminal)
-if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ -w /dev/tty ]; }; then
+# ANSI colors (disabled if NO_COLOR is set or stdout is not a terminal)
+if [ -z "${NO_COLOR:-}" ] && [ -t 1 ]; then
     C_RESET="$(printf '\033[0m')"
     C_BOLD="$(printf '\033[1m')"
     C_DIM="$(printf '\033[2m')"
@@ -66,7 +66,12 @@ if [ "$ARCH" != "aarch64" ] && [ "${FRAME_RECHARGEABLES_ALLOW_NON_AARCH64:-0}" !
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+cleanup() {
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # Detect if invoked directly from a local repo checkout (never match /bin/sh when piped)
 SCRIPT_DIR=""
@@ -123,7 +128,17 @@ fi
 log "Installing frame-rechargeables ${C_BOLD}${VERSION}${C_RESET} into ${INSTALL_DIR} (no rootfs changes required)"
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$SYSTEMD_USER_DIR" "$STEAMVR_DROPIN_DIR"
 
+atomic_install() {
+    src="$1"
+    dst="$2"
+    tmp="${dst}.tmp.$$"
+    cp -f "$src" "$tmp"
+    chmod 755 "$tmp"
+    mv -f "$tmp" "$dst"
+}
+
 # 1. Obtain libframe_rechargeables.so
+DOWNLOADED_SO=0
 if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/dist/libframe_rechargeables.so" ]; then
     log "Using local dist/libframe_rechargeables.so"
     cp -f "${SCRIPT_DIR}/dist/libframe_rechargeables.so" "${TMP_DIR}/libframe_rechargeables.so"
@@ -137,7 +152,7 @@ elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/driver/frame_rechargeables.c" ]
         CPU_FLAG="-mcpu=cortex-a720"
     fi
     gcc -Os -flto "$CPU_FLAG" -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
-        -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables \
+        -ffunction-sections -fdata-sections \
         -shared -Wl,--as-needed -Wl,--gc-sections -Wl,-O1 -Wl,-z,max-page-size=4096 -Wl,--strip-all \
         -o "${TMP_DIR}/libframe_rechargeables.so" \
         "${SCRIPT_DIR}/driver/frame_rechargeables.c" \
@@ -145,9 +160,11 @@ elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/driver/frame_rechargeables.c" ]
 else
     log "Downloading libframe_rechargeables.so (${REPO} @ ${VERSION})..."
     download_file "${RELEASE_BASE}/libframe_rechargeables.so" "${TMP_DIR}/libframe_rechargeables.so"
+    DOWNLOADED_SO=1
 fi
 
 # 2. Obtain frame-rechargeables-ui
+DOWNLOADED_UI=0
 if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/dist/frame-rechargeables-ui" ]; then
     log "Using local dist/frame-rechargeables-ui"
     cp -f "${SCRIPT_DIR}/dist/frame-rechargeables-ui" "${TMP_DIR}/frame-rechargeables-ui"
@@ -161,23 +178,48 @@ elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/ui/Cargo.toml" ] && command -v 
 else
     log "Downloading frame-rechargeables-ui (${REPO} @ ${VERSION})..."
     download_file "${RELEASE_BASE}/frame-rechargeables-ui" "${TMP_DIR}/frame-rechargeables-ui"
+    DOWNLOADED_UI=1
+fi
+
+# Verify SHA-256 checksums for downloaded release binaries
+if [ "$DOWNLOADED_SO" = "1" ] || [ "$DOWNLOADED_UI" = "1" ]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+        log "Verifying SHA-256 checksums..."
+        download_file "${RELEASE_BASE}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" \
+            || die "Failed to download SHA256SUMS.txt for verification."
+        : > "${TMP_DIR}/verify.sha256"
+        if [ "$DOWNLOADED_SO" = "1" ]; then
+            grep -E '[[:space:]]libframe_rechargeables\.so$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
+                || die "Missing libframe_rechargeables.so entry in SHA256SUMS.txt."
+        fi
+        if [ "$DOWNLOADED_UI" = "1" ]; then
+            grep -E '[[:space:]]frame-rechargeables-ui$' "${TMP_DIR}/SHA256SUMS.txt" >> "${TMP_DIR}/verify.sha256" \
+                || die "Missing frame-rechargeables-ui entry in SHA256SUMS.txt."
+        fi
+        (cd "$TMP_DIR" && sha256sum -c verify.sha256 >/dev/null) \
+            || die "SHA-256 checksum verification failed!"
+    else
+        warn "sha256sum not found; skipping checksum verification."
+    fi
 fi
 
 # 3. Save a local copy of uninstall.sh for offline removal
 if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/uninstall.sh" ]; then
     cp -f "${SCRIPT_DIR}/uninstall.sh" "${TMP_DIR}/uninstall.sh"
 else
-    download_file "${RELEASE_BASE}/uninstall.sh" "${TMP_DIR}/uninstall.sh" 2>/dev/null || true
+    if ! download_file "${RELEASE_BASE}/uninstall.sh" "${TMP_DIR}/uninstall.sh" 2>/dev/null; then
+        rm -f "${TMP_DIR}/uninstall.sh"
+    fi
 fi
 
 # Stop any running UI daemon before replacing binaries (avoids ETXTBSY on upgrades)
 systemctl_user stop frame-rechargeables-ui.service 2>/dev/null || true
 
-# Atomic install into INSTALL_DIR
-install -m 755 "${TMP_DIR}/libframe_rechargeables.so" "${INSTALL_DIR}/libframe_rechargeables.so"
-install -m 755 "${TMP_DIR}/frame-rechargeables-ui" "${INSTALL_DIR}/frame-rechargeables-ui"
-if [ -f "${TMP_DIR}/uninstall.sh" ]; then
-    install -m 755 "${TMP_DIR}/uninstall.sh" "${INSTALL_DIR}/uninstall.sh"
+# Atomic install into INSTALL_DIR (same-filesystem rename)
+atomic_install "${TMP_DIR}/libframe_rechargeables.so" "${INSTALL_DIR}/libframe_rechargeables.so"
+atomic_install "${TMP_DIR}/frame-rechargeables-ui" "${INSTALL_DIR}/frame-rechargeables-ui"
+if [ -s "${TMP_DIR}/uninstall.sh" ]; then
+    atomic_install "${TMP_DIR}/uninstall.sh" "${INSTALL_DIR}/uninstall.sh"
 fi
 
 # 4. Initialize default chemistry if not already configured
@@ -185,10 +227,30 @@ if [ ! -f "${CONFIG_DIR}/chemistry" ]; then
     printf 'nimh\n' > "${CONFIG_DIR}/chemistry"
 fi
 
-# 5. Install steamvr.service systemd user drop-in
+# 5. Install steamvr.service systemd user drop-in (preserving any existing LD_PRELOAD)
+OUR_SO="${INSTALL_DIR}/libframe_rechargeables.so"
+EXISTING_PRELOAD=""
+RAW_ENV="$(systemctl_user show -p Environment --value steamvr.service 2>/dev/null || true)"
+for token in $RAW_ENV; do
+    case "$token" in
+        LD_PRELOAD=*)
+            val="${token#LD_PRELOAD=}"
+            OLD_IFS="$IFS"
+            IFS=':'
+            for item in $val; do
+                if [ -n "$item" ] && [ "$item" != "$OUR_SO" ]; then
+                    EXISTING_PRELOAD="${EXISTING_PRELOAD:+${EXISTING_PRELOAD}:}${item}"
+                fi
+            done
+            IFS="$OLD_IFS"
+            ;;
+    esac
+done
+NEW_LD_PRELOAD="${EXISTING_PRELOAD:+${EXISTING_PRELOAD}:}${OUR_SO}"
+
 cat > "${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf" <<EOF
 [Service]
-Environment="LD_PRELOAD=${INSTALL_DIR}/libframe_rechargeables.so"
+Environment="LD_PRELOAD=${NEW_LD_PRELOAD}"
 EOF
 
 # 6. Install standalone Rust UI injector user service
@@ -200,7 +262,7 @@ After=steam.service
 
 [Service]
 Type=simple
-ExecStart=${INSTALL_DIR}/frame-rechargeables-ui
+ExecStart="${INSTALL_DIR}/frame-rechargeables-ui"
 Restart=always
 RestartSec=3
 
@@ -230,7 +292,7 @@ if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
         log "Restarting steamvr.service..."
         systemctl_user restart steamvr.service || true
     else
-        trap 'printf "\n"; log "Skipped SteamVR restart. Reboot or restart SteamVR later to apply."; rm -rf "$TMP_DIR"; exit 0' INT
+        trap 'printf "\n"; log "Skipped SteamVR restart. Reboot or restart SteamVR later to apply."; cleanup; exit 0' INT
         printf '%sPress Enter to restart SteamVR now (or Ctrl+C to do it later)...%s ' "${C_YELLOW}${C_BOLD}" "$C_RESET"
         read -r _ </dev/tty || true
         log "Restarting steamvr.service..."

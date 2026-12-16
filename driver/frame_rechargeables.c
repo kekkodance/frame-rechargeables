@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <errno.h>
 #include <link.h>
 #include <math.h>
@@ -23,7 +24,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 /* ---- OpenVR ABI definitions (frozen v001 / v004) ---- */
@@ -143,13 +143,16 @@ typedef struct {
 
 #define MAX_CONTAINERS 128
 
+#ifndef FRAME_RECHARGEABLES_UNIT_TEST
 static bool g_is_vrserver = false;
-static void *g_driver_cv_handle = NULL;
 static void *(*g_real_dlsym)(void *, const char *) = NULL;
-static void *(*g_real_dlopen)(const char *, int) = NULL;
+#endif
 static void *(*g_real_factory)(const char *, int *) = NULL;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_replay_done = PTHREAD_COND_INITIALIZER;
+static bool g_cleaning_up = false;
+static int  g_replay_in_flight = 0;
 static BatteryChemistry g_chemistry = CHEM_NIMH;
 static char g_config_dir[512];
 static char g_config_path[576];
@@ -180,12 +183,11 @@ static WrappedProperties g_wrapped_props;
 
 /* ---- Helpers ---- */
 
-static bool ends_with(const char *str, const char *suffix) {
-    if (!str || !suffix) return false;
-    size_t slen = strlen(str);
-    size_t suflen = strlen(suffix);
-    if (suflen > slen) return false;
-    return strcmp(str + slen - suflen, suffix) == 0;
+static bool path_basename_eq(const char *path, const char *name) {
+    if (!path || !name) return false;
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    return strcmp(base, name) == 0;
 }
 
 static void init_config_paths(void) {
@@ -368,9 +370,10 @@ static void replay_all_frame_controllers(void) {
     IVRPropertiesObj *real_props = NULL;
 
     pthread_mutex_lock(&g_lock);
-    real_props = g_wrapped_props.real;
+    real_props = __atomic_load_n(&g_wrapped_props.real, __ATOMIC_ACQUIRE);
     BatteryChemistry chem = g_chemistry;
-    if (real_props) {
+    if (!g_cleaning_up && real_props) {
+        g_replay_in_flight++;
         for (int i = 0; i < g_container_count; i++) {
             if (g_containers[i].kind == DEV_FRAME_CTRL && g_containers[i].has_battery) {
                 pending[pending_count].container = g_containers[i].container;
@@ -380,8 +383,14 @@ static void replay_all_frame_controllers(void) {
                 pending_count++;
             }
         }
+    } else {
+        real_props = NULL;
     }
     pthread_mutex_unlock(&g_lock);
+
+    if (!real_props) {
+        return;
+    }
 
     for (int i = 0; i < pending_count; i++) {
         float v = pending[i].value;
@@ -394,24 +403,17 @@ static void replay_all_frame_controllers(void) {
         w.unTag = k_unFloatPropertyTag;
         real_props->vtable->WritePropertyBatch(real_props, pending[i].container, &w, 1);
     }
-}
 
-static void ensure_config_dir(void) {
-    char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s", g_config_dir);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            mkdir(tmp, 0755);
-            *p = '/';
-        }
+    pthread_mutex_lock(&g_lock);
+    g_replay_in_flight--;
+    if (g_replay_in_flight == 0) {
+        pthread_cond_broadcast(&g_replay_done);
     }
-    mkdir(tmp, 0755);
+    pthread_mutex_unlock(&g_lock);
 }
 
 static void *config_watcher_thread(void *arg) {
     (void)arg;
-    ensure_config_dir();
 
     int fd = inotify_init1(IN_CLOEXEC);
     int wd = -1;
@@ -424,7 +426,7 @@ static void *config_watcher_thread(void *arg) {
     char evbuf[1024] __attribute__((aligned(__alignof__(struct inotify_event))));
     for (;;) {
         if (fd >= 0 && wd < 0) {
-            ensure_config_dir();
+            /* Do not recreate g_config_dir if it was removed (e.g. during uninstall). */
             wd = inotify_add_watch(fd, g_config_dir, watch_mask);
         }
         if (fd >= 0 && wd >= 0) {
@@ -482,13 +484,15 @@ static void start_watcher_once(void) {
 
 static ETrackedPropertyError props_ReadPropertyBatch(void *self, PropertyContainerHandle_t ulContainer,
                                                      PropertyRead_t *pBatch, uint32_t unCount) {
-    IVRPropertiesObj *real = ((WrappedProperties *)self)->real;
+    IVRPropertiesObj *real = __atomic_load_n(&((WrappedProperties *)self)->real, __ATOMIC_ACQUIRE);
+    if (!real) return 1;
     return real->vtable->ReadPropertyBatch(real, ulContainer, pBatch, unCount);
 }
 
 static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContainerHandle_t ulContainer,
                                                       PropertyWrite_t *pBatch, uint32_t unCount) {
-    IVRPropertiesObj *real = ((WrappedProperties *)self)->real;
+    IVRPropertiesObj *real = __atomic_load_n(&((WrappedProperties *)self)->real, __ATOMIC_ACQUIRE);
+    if (!real) return 1;
     if (!pBatch || unCount == 0) {
         return real->vtable->WritePropertyBatch(real, ulContainer, pBatch, unCount);
     }
@@ -599,12 +603,14 @@ static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContai
 }
 
 static const char *props_GetPropErrorNameFromEnum(void *self, ETrackedPropertyError error) {
-    IVRPropertiesObj *real = ((WrappedProperties *)self)->real;
+    IVRPropertiesObj *real = __atomic_load_n(&((WrappedProperties *)self)->real, __ATOMIC_ACQUIRE);
+    if (!real) return "";
     return real->vtable->GetPropErrorNameFromEnum(real, error);
 }
 
 static PropertyContainerHandle_t props_TrackedDeviceToPropertyContainer(void *self, TrackedDeviceIndex_t nDevice) {
-    IVRPropertiesObj *real = ((WrappedProperties *)self)->real;
+    IVRPropertiesObj *real = __atomic_load_n(&((WrappedProperties *)self)->real, __ATOMIC_ACQUIRE);
+    if (!real) return 0;
     return real->vtable->TrackedDeviceToPropertyContainer(real, nDevice);
 }
 
@@ -618,12 +624,13 @@ static IVRPropertiesVTable g_props_vtable = {
 /* ---- Wrapped IVRDriverContext ---- */
 
 static void *ctx_GetGenericInterface(void *self, const char *pchInterfaceVersion, EVRInitError *peError) {
-    IVRDriverContextObj *real = ((WrappedContext *)self)->real;
+    IVRDriverContextObj *real = __atomic_load_n(&((WrappedContext *)self)->real, __ATOMIC_ACQUIRE);
+    if (!real) return NULL;
     void *iface = real->vtable->GetGenericInterface(real, pchInterfaceVersion, peError);
     if (iface && pchInterfaceVersion && strcmp(pchInterfaceVersion, "IVRProperties_001") == 0) {
         pthread_mutex_lock(&g_lock);
         g_wrapped_props.vtable = &g_props_vtable;
-        g_wrapped_props.real = (IVRPropertiesObj *)iface;
+        __atomic_store_n(&g_wrapped_props.real, (IVRPropertiesObj *)iface, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&g_lock);
         start_watcher_once();
         return &g_wrapped_props;
@@ -632,7 +639,8 @@ static void *ctx_GetGenericInterface(void *self, const char *pchInterfaceVersion
 }
 
 static DriverHandle_t ctx_GetDriverHandle(void *self) {
-    IVRDriverContextObj *real = ((WrappedContext *)self)->real;
+    IVRDriverContextObj *real = __atomic_load_n(&((WrappedContext *)self)->real, __ATOMIC_ACQUIRE);
+    if (!real) return 0;
     return real->vtable->GetDriverHandle(real);
 }
 
@@ -644,43 +652,59 @@ static IVRDriverContextVTable g_ctx_vtable = {
 /* ---- Wrapped IServerTrackedDeviceProvider_004 ---- */
 
 static EVRInitError provider_Init(void *self, void *pDriverContext) {
-    IServerTrackedDeviceProviderObj *real = ((WrappedProvider *)self)->real;
+    IServerTrackedDeviceProviderObj *real = __atomic_load_n(&((WrappedProvider *)self)->real, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_lock);
+    g_cleaning_up = false;
     g_wrapped_context.vtable = &g_ctx_vtable;
-    g_wrapped_context.real = (IVRDriverContextObj *)pDriverContext;
+    __atomic_store_n(&g_wrapped_context.real, (IVRDriverContextObj *)pDriverContext, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_lock);
     return real->vtable->Init(real, &g_wrapped_context);
 }
 
 static void provider_Cleanup(void *self) {
+    /* Stop new replays and wait for any in-flight replay BEFORE calling real Cleanup(),
+     * keeping g_wrapped_props.real valid in case driver_cv.so accesses IVRProperties_001
+     * during its own teardown. */
     pthread_mutex_lock(&g_lock);
-    g_wrapped_props.real = NULL;
+    g_cleaning_up = true;
+    while (g_replay_in_flight > 0) {
+        pthread_cond_wait(&g_replay_done, &g_lock);
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    IServerTrackedDeviceProviderObj *real = __atomic_load_n(&((WrappedProvider *)self)->real, __ATOMIC_ACQUIRE);
+    if (real) {
+        real->vtable->Cleanup(real);
+    }
+
+    pthread_mutex_lock(&g_lock);
+    __atomic_store_n(&g_wrapped_props.real, NULL, __ATOMIC_RELEASE);
     g_container_count = 0;
     pthread_mutex_unlock(&g_lock);
-    IServerTrackedDeviceProviderObj *real = ((WrappedProvider *)self)->real;
-    real->vtable->Cleanup(real);
 }
 
 static const char *const *provider_GetInterfaceVersions(void *self) {
-    IServerTrackedDeviceProviderObj *real = ((WrappedProvider *)self)->real;
+    IServerTrackedDeviceProviderObj *real = __atomic_load_n(&((WrappedProvider *)self)->real, __ATOMIC_ACQUIRE);
     return real->vtable->GetInterfaceVersions(real);
 }
 
 static void provider_RunFrame(void *self) {
-    IServerTrackedDeviceProviderObj *real = ((WrappedProvider *)self)->real;
+    IServerTrackedDeviceProviderObj *real = __atomic_load_n(&((WrappedProvider *)self)->real, __ATOMIC_ACQUIRE);
     real->vtable->RunFrame(real);
 }
 
 static bool provider_ShouldBlockStandbyMode(void *self) {
-    IServerTrackedDeviceProviderObj *real = ((WrappedProvider *)self)->real;
+    IServerTrackedDeviceProviderObj *real = __atomic_load_n(&((WrappedProvider *)self)->real, __ATOMIC_ACQUIRE);
     return real->vtable->ShouldBlockStandbyMode(real);
 }
 
 static void provider_EnterStandby(void *self) {
-    IServerTrackedDeviceProviderObj *real = ((WrappedProvider *)self)->real;
+    IServerTrackedDeviceProviderObj *real = __atomic_load_n(&((WrappedProvider *)self)->real, __ATOMIC_ACQUIRE);
     real->vtable->EnterStandby(real);
 }
 
 static void provider_LeaveStandby(void *self) {
-    IServerTrackedDeviceProviderObj *real = ((WrappedProvider *)self)->real;
+    IServerTrackedDeviceProviderObj *real = __atomic_load_n(&((WrappedProvider *)self)->real, __ATOMIC_ACQUIRE);
     real->vtable->LeaveStandby(real);
 }
 
@@ -701,11 +725,13 @@ static void *wrapped_HmdDriverFactory(const char *pInterfaceName, int *pReturnCo
     void *obj = real_factory(pInterfaceName, pReturnCode);
     if (obj && pInterfaceName && strcmp(pInterfaceName, "IServerTrackedDeviceProvider_004") == 0) {
         g_wrapped_provider.vtable = &g_provider_vtable;
-        g_wrapped_provider.real = (IServerTrackedDeviceProviderObj *)obj;
+        __atomic_store_n(&g_wrapped_provider.real, (IServerTrackedDeviceProviderObj *)obj, __ATOMIC_RELEASE);
         return &g_wrapped_provider;
     }
     return obj;
 }
+
+#ifndef FRAME_RECHARGEABLES_UNIT_TEST
 
 /* ---- Dynamic linker hooks ---- */
 
@@ -720,77 +746,132 @@ static void *(*get_real_dlsym(void))(void *, const char *) {
     return fn;
 }
 
-static void *(*get_real_dlopen(void))(const char *, int) {
-    void *(*fn)(const char *, int) = __atomic_load_n(&g_real_dlopen, __ATOMIC_ACQUIRE);
-    if (!fn) {
-        void *(*real_dlsym)(void *, const char *) = get_real_dlsym();
-        if (real_dlsym) {
-            fn = (void *(*)(const char *, int))real_dlsym(RTLD_NEXT, "dlopen");
-            if (fn) __atomic_store_n(&g_real_dlopen, fn, __ATOMIC_RELEASE);
-        }
-    }
-    return fn;
-}
-
 __attribute__((constructor))
 static void frame_rechargeables_init(void) {
-    (void)get_real_dlopen();
+    (void)get_real_dlsym();
     char exe[512];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n > 0) {
         exe[n] = '\0';
-        const char *base = strrchr(exe, '/');
-        base = base ? base + 1 : exe;
-        if (strcmp(base, "vrserver") == 0) {
+        if (path_basename_eq(exe, "vrserver")) {
             init_config_paths();
             __atomic_store_n(&g_is_vrserver, true, __ATOMIC_RELEASE);
         }
     }
 }
 
-__attribute__((visibility("default")))
-void *dlopen(const char *filename, int flags) {
-    void *(*real_dlopen)(const char *, int) = get_real_dlopen();
-    if (!real_dlopen) return NULL;
-    void *h = real_dlopen(filename, flags);
-    if (__atomic_load_n(&g_is_vrserver, __ATOMIC_ACQUIRE) &&
-        h && filename && ends_with(filename, "driver_cv.so")) {
-        __atomic_store_n(&g_driver_cv_handle, h, __ATOMIC_RELEASE);
+typedef struct {
+    uintptr_t base;
+    char      name[512];
+} PhdrCandidate;
+
+typedef struct {
+    uintptr_t      caller_addr;
+    uintptr_t      self_addr;
+    bool           found_caller;
+    bool           caller_is_self;
+    bool           skip_self;
+    PhdrCandidate *items;
+    size_t         count;
+    size_t         cap;
+} RtldNextWalk;
+
+static bool addr_in_phdr(const struct dl_phdr_info *info, uintptr_t addr) {
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD) continue;
+        uintptr_t start = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+        uintptr_t end = start + (uintptr_t)ph->p_memsz;
+        if (addr >= start && addr < end) {
+            return true;
+        }
     }
-    return h;
+    return false;
+}
+
+static int collect_after_caller_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    RtldNextWalk *w = (RtldNextWalk *)data;
+
+    if (!w->found_caller) {
+        if (addr_in_phdr(info, w->caller_addr)) {
+            w->found_caller = true;
+            if (addr_in_phdr(info, w->self_addr)) {
+                w->caller_is_self = true;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (!info->dlpi_name || !info->dlpi_name[0]) {
+        return 0;
+    }
+    if (w->skip_self && addr_in_phdr(info, w->self_addr)) {
+        return 0;
+    }
+
+    if (w->count == w->cap) {
+        size_t next_cap = w->cap ? w->cap * 2 : 64;
+        PhdrCandidate *grown = (PhdrCandidate *)realloc(w->items, next_cap * sizeof(PhdrCandidate));
+        if (!grown) return 1;
+        w->items = grown;
+        w->cap = next_cap;
+    }
+
+    w->items[w->count].base = (uintptr_t)info->dlpi_addr;
+    snprintf(w->items[w->count].name, sizeof(w->items[w->count].name), "%s", info->dlpi_name);
+    w->count++;
+    return 0;
 }
 
 static void *resolve_rtld_next_from_caller(void *caller, const char *symbol,
                                            void *(*real_dlsym)(void *, const char *)) {
-    Dl_info caller_info;
-    struct link_map *caller_lm = NULL;
-    if (dladdr1(caller, &caller_info, (void **)&caller_lm, RTLD_DL_LINKMAP) &&
-        caller_lm && caller_lm->l_prev != NULL) {
-        Dl_info self_info;
-        struct link_map *self_lm = NULL;
-        (void)dladdr1((void *)&resolve_rtld_next_from_caller, &self_info, (void **)&self_lm, RTLD_DL_LINKMAP);
-        if (caller_lm != self_lm) {
-            void *(*real_dlopen)(const char *, int) = get_real_dlopen();
-            if (real_dlopen) {
-                for (struct link_map *cur = caller_lm->l_next; cur != NULL; cur = cur->l_next) {
-                    if (!cur->l_name || !cur->l_name[0]) continue;
-                    void *h = real_dlopen(cur->l_name, RTLD_LAZY | RTLD_NOLOAD);
-                    if (!h) continue;
-                    void *sym = real_dlsym(h, symbol);
-                    dlclose(h);
-                    if (sym) return sym;
-                }
-                return NULL;
+    /* Snapshot loaded objects after caller under glibc's internal loader lock
+     * via dl_iterate_phdr, then probe outside the lock and verify dli_fbase so
+     * DT_NEEDED lookup cannot return an earlier library or the caller itself. */
+    RtldNextWalk walk;
+    memset(&walk, 0, sizeof(walk));
+    walk.caller_addr = (uintptr_t)caller;
+    walk.self_addr = (uintptr_t)&resolve_rtld_next_from_caller;
+    walk.skip_self = (strcmp(symbol, "dlsym") == 0);
+
+    dl_iterate_phdr(collect_after_caller_cb, &walk);
+
+    if (!walk.found_caller || walk.caller_is_self) {
+        free(walk.items);
+        return real_dlsym(RTLD_NEXT, symbol);
+    }
+
+    void *found = NULL;
+    for (size_t i = 0; i < walk.count; i++) {
+        void *h = dlopen(walk.items[i].name, RTLD_LAZY | RTLD_NOLOAD);
+        if (!h) continue;
+        void *sym = real_dlsym(h, symbol);
+        if (sym) {
+            Dl_info sym_info;
+            if (dladdr(sym, &sym_info) && (uintptr_t)sym_info.dli_fbase == walk.items[i].base) {
+                found = sym;
+                dlclose(h);
+                break;
             }
         }
+        dlclose(h);
     }
-    return real_dlsym(RTLD_NEXT, symbol);
+    free(walk.items);
+
+    if (found) {
+        (void)dlerror();
+        return found;
+    }
+    return NULL;
 }
 
 __attribute__((visibility("default")))
 void *dlsym(void *handle, const char *symbol) {
     void *(*real_dlsym)(void *, const char *) = get_real_dlsym();
     if (!real_dlsym) return NULL;
+    if (!symbol) return real_dlsym(handle, symbol);
     if (handle == RTLD_NEXT) {
         void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
         return resolve_rtld_next_from_caller(caller, symbol, real_dlsym);
@@ -798,18 +879,13 @@ void *dlsym(void *handle, const char *symbol) {
     void *sym = real_dlsym(handle, symbol);
     if (__atomic_load_n(&g_is_vrserver, __ATOMIC_ACQUIRE) &&
         sym && strcmp(symbol, "HmdDriverFactory") == 0) {
-        void *cv_handle = __atomic_load_n(&g_driver_cv_handle, __ATOMIC_ACQUIRE);
-        bool is_cv = (handle != NULL && handle == cv_handle);
-        if (!is_cv) {
-            Dl_info info;
-            if (dladdr(sym, &info) && info.dli_fname && ends_with(info.dli_fname, "driver_cv.so")) {
-                is_cv = true;
-            }
-        }
-        if (is_cv) {
+        Dl_info info;
+        if (dladdr(sym, &info) && info.dli_fname && path_basename_eq(info.dli_fname, "driver_cv.so")) {
             __atomic_store_n(&g_real_factory, (void *(*)(const char *, int *))sym, __ATOMIC_RELEASE);
             return (void *)wrapped_HmdDriverFactory;
         }
     }
     return sym;
 }
+
+#endif /* FRAME_RECHARGEABLES_UNIT_TEST */

@@ -14,7 +14,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const INJECT_JS_TEMPLATE: &str = include_str!("../inject.js");
 const BINDING_NAME: &str = "__frameRechargeablesSetChemistry";
@@ -62,20 +62,25 @@ fn read_chemistry() -> &'static str {
     }
 }
 
-fn write_chemistry(val: &str) -> io::Result<()> {
+fn write_chemistry(val: &str) -> io::Result<Option<&'static str>> {
     let clean = match val.trim().to_ascii_lowercase().as_str() {
         "alkaline" => "alkaline",
         "nimh" | "ni-mh" => "nimh",
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
     let dir = config_dir();
     fs::create_dir_all(&dir)?;
     let tmp = dir.join(".chemistry.tmp");
     let dst = dir.join("chemistry");
-    fs::write(&tmp, format!("{}\n", clean))?;
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(clean.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+    }
     fs::rename(&tmp, &dst)?;
     log(&format!("Saved chemistry={} to {}", clean, dst.display()));
-    Ok(())
+    Ok(Some(clean))
 }
 
 fn build_inject_script() -> String {
@@ -194,6 +199,7 @@ const MAX_WS_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 const MAX_HTTP_RESPONSE_LEN: u64 = 4 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 128;
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const WS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq)]
 enum Json {
@@ -480,20 +486,27 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
         let size_line = std::str::from_utf8(&body[pos..pos + crlf]).ok()?;
         let size_hex = size_line.split(';').next()?.trim();
         let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
-        pos += crlf + 2;
+        pos = pos.checked_add(crlf)?.checked_add(2)?;
         if chunk_len == 0 {
-            break;
-        }
-        if pos + chunk_len > body.len() {
+            if body.get(pos..pos + 2) == Some(b"\r\n")
+                || body[pos..].windows(4).any(|w| w == b"\r\n\r\n")
+            {
+                return Some(out);
+            }
             return None;
         }
-        out.extend_from_slice(&body[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if body.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
+        let end = pos.checked_add(chunk_len)?;
+        if end > body.len() {
+            return None;
         }
+        out.extend_from_slice(&body[pos..end]);
+        pos = end;
+        if body.get(pos..pos + 2) != Some(b"\r\n") {
+            return None;
+        }
+        pos += 2;
     }
-    Some(out)
+    None
 }
 
 fn parse_content_length(hdr_str: &str) -> Option<usize> {
@@ -505,6 +518,19 @@ fn parse_content_length(hdr_str: &str) -> Option<usize> {
         }
     }
     None
+}
+
+fn is_chunked_encoding(hdr_str: &str) -> bool {
+    for line in hdr_str.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
@@ -526,6 +552,7 @@ fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
     let mut hdr_end_opt: Option<usize> = None;
     let mut content_len: Option<usize> = None;
     let mut is_chunked = false;
+    let mut decoded_chunked: Option<Vec<u8>> = None;
 
     while (raw.len() as u64) < MAX_HTTP_RESPONSE_LEN {
         let n = match stream.read(&mut tmp) {
@@ -539,38 +566,66 @@ fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
         if hdr_end_opt.is_none() {
             if let Some(end) = find_header_end(&raw) {
                 let hdr_str = String::from_utf8_lossy(&raw[..end]);
+                let status_line = hdr_str.lines().next().unwrap_or("");
+                let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
+                if !status_line.starts_with("HTTP/") || status_code != "200" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected HTTP status: {}", status_line),
+                    ));
+                }
                 content_len = parse_content_length(&hdr_str);
-                is_chunked = hdr_str
-                    .to_ascii_lowercase()
-                    .contains("transfer-encoding: chunked");
+                is_chunked = is_chunked_encoding(&hdr_str);
                 hdr_end_opt = Some(end);
             }
         }
 
         if let Some(hdr_end) = hdr_end_opt {
             if let Some(cl) = content_len {
-                if raw.len() >= hdr_end + cl {
+                if cl as u64 > MAX_HTTP_RESPONSE_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP Content-Length too large",
+                    ));
+                }
+                if raw.len() >= hdr_end.saturating_add(cl) {
                     break;
                 }
-            } else if is_chunked && raw[hdr_end..].windows(5).any(|w| w == b"0\r\n\r\n") {
-                break;
+            } else if is_chunked {
+                if let Some(decoded) = decode_chunked(&raw[hdr_end..]) {
+                    decoded_chunked = Some(decoded);
+                    break;
+                }
             }
         }
     }
 
     let hdr_end = hdr_end_opt
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
-    let body = if let Some(cl) = content_len {
-        let end = (hdr_end + cl).min(raw.len());
-        &raw[hdr_end..end]
-    } else {
-        &raw[hdr_end..]
-    };
     let decoded = if is_chunked {
-        decode_chunked(body)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid chunked body"))?
+        match decoded_chunked {
+            Some(d) => d,
+            None => decode_chunked(&raw[hdr_end..]).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid chunked body")
+            })?,
+        }
+    } else if let Some(cl) = content_len {
+        let needed = hdr_end.saturating_add(cl);
+        if raw.len() < needed {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated HTTP response",
+            ));
+        }
+        raw[hdr_end..needed].to_vec()
     } else {
-        body.to_vec()
+        if (raw.len() as u64) >= MAX_HTTP_RESPONSE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response too large",
+            ));
+        }
+        raw[hdr_end..].to_vec()
     };
     Ok(String::from_utf8_lossy(&decoded).into_owned())
 }
@@ -592,6 +647,8 @@ struct WebSocket {
     stream: TcpStream,
     buf: Vec<u8>,
     awaiting_pong: bool,
+    last_rx: Instant,
+    last_ping: Instant,
 }
 
 impl WebSocket {
@@ -604,6 +661,12 @@ impl WebSocket {
             host.parse()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
         };
+        if !ip.is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing non-loopback CDP WebSocket target",
+            ));
+        }
         let addr = SocketAddr::new(ip, port);
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -666,12 +729,15 @@ impl WebSocket {
         }
 
         let leftover = resp[hdr_end..].to_vec();
-        stream.set_read_timeout(Some(WS_HEARTBEAT_INTERVAL))?;
+        stream.set_read_timeout(Some(WS_POLL_INTERVAL))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let now = Instant::now();
         Ok(Self {
             stream,
             buf: leftover,
             awaiting_pong: false,
+            last_rx: now,
+            last_ping: now,
         })
     }
 
@@ -722,8 +788,9 @@ impl WebSocket {
         self.send_frame(0x1, text.as_bytes())
     }
 
-    fn recv_text(&mut self) -> io::Result<String> {
+    fn recv_text_or_tick(&mut self) -> io::Result<Option<String>> {
         let mut fragments = Vec::new();
+        let mut in_text_message = false;
         loop {
             let hdr = match self.read_exact_buf(2) {
                 Ok(h) => h,
@@ -731,21 +798,27 @@ impl WebSocket {
                     if (e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::TimedOut)
                         && self.buf.is_empty()
-                        && fragments.is_empty() =>
+                        && fragments.is_empty()
+                        && !in_text_message =>
                 {
                     if self.awaiting_pong {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "WebSocket heartbeat timed out",
-                        ));
+                        if self.last_ping.elapsed() >= WS_HEARTBEAT_INTERVAL {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "WebSocket heartbeat timed out",
+                            ));
+                        }
+                    } else if self.last_rx.elapsed() >= WS_HEARTBEAT_INTERVAL {
+                        self.awaiting_pong = true;
+                        self.last_ping = Instant::now();
+                        self.send_frame(0x9, b"hb")?;
                     }
-                    self.awaiting_pong = true;
-                    self.send_frame(0x9, b"hb")?;
-                    continue;
+                    return Ok(None);
                 }
                 Err(e) => return Err(e),
             };
             self.awaiting_pong = false;
+            self.last_rx = Instant::now();
             let fin = (hdr[0] & 0x80) != 0;
             let opcode = hdr[0] & 0x0F;
             let masked = (hdr[1] & 0x80) != 0;
@@ -789,7 +862,18 @@ impl WebSocket {
                     self.send_frame(0xA, &payload)?;
                 }
                 0xA => {} // Pong
-                0x1 | 0x0 => {
+                0x1 => {
+                    fragments.clear();
+                    fragments.extend_from_slice(&payload);
+                    if fin {
+                        return Ok(Some(String::from_utf8_lossy(&fragments).into_owned()));
+                    }
+                    in_text_message = true;
+                }
+                0x0 => {
+                    if !in_text_message {
+                        continue;
+                    }
                     if fragments.len().saturating_add(payload.len()) > MAX_WS_MESSAGE_LEN {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -798,10 +882,23 @@ impl WebSocket {
                     }
                     fragments.extend_from_slice(&payload);
                     if fin {
-                        return Ok(String::from_utf8_lossy(&fragments).into_owned());
+                        return Ok(Some(String::from_utf8_lossy(&fragments).into_owned()));
                     }
                 }
+                0x2 => {
+                    fragments.clear();
+                    in_text_message = false;
+                }
                 _ => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn recv_text(&mut self) -> io::Result<String> {
+        loop {
+            if let Some(text) = self.recv_text_or_tick()? {
+                return Ok(text);
             }
         }
     }
@@ -850,11 +947,33 @@ fn cdp_send(ws: &mut WebSocket, next_id: &mut u64, method: &str, params_json: Op
     ws.send_text(&msg)
 }
 
+fn config_mtime() -> Option<SystemTime> {
+    fs::metadata(config_file()).and_then(|m| m.modified()).ok()
+}
+
+fn push_chemistry_to_host(ws: &mut WebSocket, next_id: &mut u64, chem: &str) -> io::Result<()> {
+    let expr = format!(
+        "window.__frameRechargeablesUpdateFromHost && window.__frameRechargeablesUpdateFromHost({});",
+        json_escape_str(chem)
+    );
+    cdp_send(
+        ws,
+        next_id,
+        "Runtime.evaluate",
+        Some(&format!(
+            "{{\"expression\":{},\"awaitPromise\":false}}",
+            json_escape_str(&expr)
+        )),
+    )
+}
+
 fn run_session(ws_url: &str) -> io::Result<()> {
     log(&format!("Connecting to SharedJSContext: {}", ws_url));
     let mut ws = WebSocket::connect(ws_url)?;
     let mut next_id = 1u64;
 
+    let mut last_chem = read_chemistry();
+    let mut last_mtime = config_mtime();
     let script = build_inject_script();
     let script_escaped = json_escape_str(&script);
     let binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_NAME));
@@ -874,14 +993,42 @@ fn run_session(ws_url: &str) -> io::Result<()> {
         "Runtime.evaluate",
         Some(&format!("{{\"expression\":{},\"awaitPromise\":false}}", script_escaped)),
     )?;
-    log("Injected Battery Chemistry UI into SharedJSContext");
+    log("Sent Battery Chemistry UI injection commands to SharedJSContext");
 
     loop {
-        let raw = ws.recv_text()?;
+        let Some(raw) = ws.recv_text_or_tick()? else {
+            let mtime = config_mtime();
+            if mtime != last_mtime {
+                last_mtime = mtime;
+                let chem = read_chemistry();
+                if chem != last_chem {
+                    last_chem = chem;
+                    log(&format!("Detected external config change: chemistry={}", chem));
+                    push_chemistry_to_host(&mut ws, &mut next_id, chem)?;
+                }
+            }
+            continue;
+        };
         let Some(msg) = JsonParser::parse(&raw) else {
             continue;
         };
         let Some(method) = msg.get("method").and_then(Json::as_str) else {
+            if let Some(err) = msg.get("error") {
+                let err_msg = err
+                    .get("message")
+                    .and_then(Json::as_str)
+                    .unwrap_or("unknown CDP error");
+                log(&format!("CDP command error: {}", err_msg));
+            } else if let Some(exc) = msg
+                .get("result")
+                .and_then(|r| r.get("exceptionDetails"))
+            {
+                let text = exc
+                    .get("text")
+                    .and_then(Json::as_str)
+                    .unwrap_or("uncaught JS exception");
+                log(&format!("CDP evaluate exception: {}", text));
+            }
             continue;
         };
 
@@ -889,8 +1036,13 @@ fn run_session(ws_url: &str) -> io::Result<()> {
             if let Some(params) = msg.get("params") {
                 if params.get("name").and_then(Json::as_str) == Some(BINDING_NAME) {
                     if let Some(payload) = params.get("payload").and_then(Json::as_str) {
-                        if let Err(e) = write_chemistry(payload) {
-                            log(&format!("Error saving chemistry: {}", e));
+                        match write_chemistry(payload) {
+                            Ok(Some(saved)) => {
+                                last_chem = saved;
+                                last_mtime = config_mtime();
+                            }
+                            Ok(None) => {}
+                            Err(e) => log(&format!("Error saving chemistry: {}", e)),
                         }
                     }
                 }
@@ -922,17 +1074,10 @@ fn run_session(ws_url: &str) -> io::Result<()> {
             }
         } else if method == "Page.loadEventFired" || method == "Runtime.executionContextCreated" {
             let chem = read_chemistry();
-            let expr = format!(
-                "window.__frameRechargeablesUpdateFromHost && window.__frameRechargeablesUpdateFromHost({});",
-                json_escape_str(chem)
-            );
+            last_chem = chem;
+            last_mtime = config_mtime();
             let _ = cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&binding_params));
-            let _ = cdp_send(
-                &mut ws,
-                &mut next_id,
-                "Runtime.evaluate",
-                Some(&format!("{{\"expression\":{},\"awaitPromise\":false}}", json_escape_str(&expr))),
-            );
+            let _ = push_chemistry_to_host(&mut ws, &mut next_id, chem);
         }
     }
 }
@@ -1109,6 +1254,76 @@ mod tests {
 
         let got = http_get_localhost(port, "/json").expect("http_get_localhost");
         assert_eq!(got, body);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_decode_chunked_embedded_terminator_and_overflow() {
+        let payload = b"hello 0\r\n\r\n world";
+        let encoded = format!("{:x}\r\n{}\r\n0\r\n\r\n", payload.len(), std::str::from_utf8(payload).unwrap());
+        assert_eq!(decode_chunked(encoded.as_bytes()), Some(payload.to_vec()));
+        // Incomplete chunked stream must return None
+        assert_eq!(decode_chunked(b"5\r\nhello\r\n"), None);
+        // Overflowing chunk length must return None cleanly
+        assert_eq!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn test_http_get_rejects_non_200_and_huge_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 1024];
+            let _ = conn.read(&mut req_buf);
+            conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .expect("write 404");
+
+            let (mut conn2, _) = listener.accept().expect("accept 2");
+            let _ = conn2.read(&mut req_buf);
+            conn2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n")
+                .expect("write huge cl");
+        });
+
+        assert!(http_get_localhost(port, "/json").is_err());
+        assert!(http_get_localhost(port, "/json").is_err());
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_websocket_ignores_fragmented_binary_before_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 4096];
+            let n = conn.read(&mut req_buf).expect("read req");
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                .expect("key")
+                .trim()
+                .to_string();
+            let accept = base64_encode(&sha1(format!("{}{}", key, WS_GUID).as_bytes()));
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept
+            );
+            conn.write_all(resp.as_bytes()).expect("write resp");
+
+            // Fragmented binary message (0x02 fin=0, then 0x80 fin=1 continuation)
+            conn.write_all(&[0x02, 3, 1, 2, 3]).expect("bin start");
+            conn.write_all(&[0x80, 2, 4, 5]).expect("bin cont");
+            // Valid text message
+            conn.write_all(&[0x81, 2, b'o', b'k']).expect("text");
+        });
+
+        let mut ws = WebSocket::connect(&format!("ws://127.0.0.1:{}/devtools/page/TEST", port))
+            .expect("connect");
+        assert_eq!(ws.recv_text().expect("recv"), "ok");
         server.join().expect("server thread");
     }
 }
