@@ -255,7 +255,7 @@ RAW_ENV="$(systemctl_user show -p Environment --value steamvr.service 2>/dev/nul
 if [ -n "$RAW_ENV" ]; then
     PRELOAD_VAL="$(printf '%s\n' "$RAW_ENV" | sed -n \
         -e 's/.*"\(LD_PRELOAD=[^"]*\)".*/\1/p' \
-        -e 's/\(.*[[:space:]]\)\{0,1\}\(LD_PRELOAD=[^[:space:]"]*\).*/\2/p' \
+        -e 's/^\(.*[[:space:]]\)\{0,1\}\(LD_PRELOAD=[^[:space:]"]*\).*/\2/p' \
         | head -n 1)"
     PRELOAD_VAL="${PRELOAD_VAL#LD_PRELOAD=}"
     if [ -n "$PRELOAD_VAL" ]; then
