@@ -513,6 +513,8 @@ static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContai
     }
 
     bool has_battery_write = false;
+    bool saw_frame = false;
+    bool saw_other_ctrl_type = false;
 
     /* Pass 1: track controller identity from string properties */
     for (uint32_t i = 0; i < unCount; i++) {
@@ -523,21 +525,10 @@ static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContai
                  e->prop == Prop_ModelNumber_String ||
                  e->prop == Prop_RenderModelName_String)) {
                 if (string_indicates_frame_controller((const char *)e->pvBuffer, e->unBufferSize)) {
-                    pthread_mutex_lock(&g_lock);
-                    TrackedContainer *tc = find_or_add_container_locked(ulContainer);
-                    if (tc) tc->kind = DEV_FRAME_CTRL;
-                    pthread_mutex_unlock(&g_lock);
+                    saw_frame = true;
                 } else if (e->prop == Prop_ControllerType_String &&
                            e->unBufferSize > 0 && ((const char *)e->pvBuffer)[0] != '\0') {
-                    pthread_mutex_lock(&g_lock);
-                    for (int k = 0; k < g_container_count; k++) {
-                        if (g_containers[k].container == ulContainer) {
-                            g_containers[k].kind = DEV_UNKNOWN;
-                            g_containers[k].has_battery = false;
-                            break;
-                        }
-                    }
-                    pthread_mutex_unlock(&g_lock);
+                    saw_other_ctrl_type = true;
                 }
             } else if (e->prop == Prop_DeviceBatteryPercentage_Float &&
                        e->unTag == k_unFloatPropertyTag &&
@@ -545,6 +536,21 @@ static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContai
                 has_battery_write = true;
             }
         }
+    }
+
+    if (saw_frame) {
+        pthread_mutex_lock(&g_lock);
+        TrackedContainer *tc = find_or_add_container_locked(ulContainer);
+        if (tc) tc->kind = DEV_FRAME_CTRL;
+        pthread_mutex_unlock(&g_lock);
+    } else if (saw_other_ctrl_type) {
+        pthread_mutex_lock(&g_lock);
+        TrackedContainer *tc = find_or_add_container_locked(ulContainer);
+        if (tc) {
+            tc->kind = DEV_OTHER;
+            tc->has_battery = false;
+        }
+        pthread_mutex_unlock(&g_lock);
     }
 
     if (!has_battery_write) {
@@ -1077,7 +1083,13 @@ static void *resolve_rtld_next_from_caller(void *caller, const char *symbol,
     int caller_idx = find_startup_index((uintptr_t)caller);
     if (caller_idx >= 0 && g_has_preload_before_self &&
         g_self_startup_idx >= 0 && caller_idx < g_self_startup_idx) {
-        return resolve_after_caller_slow(caller, symbol, real_dlsym, true);
+        void *s = resolve_after_caller_slow(caller, symbol, real_dlsym, true);
+        if (s) return s;
+        void *global_sym = real_dlsym(RTLD_NEXT, symbol);
+        if (global_sym && find_startup_index((uintptr_t)global_sym) < 0) {
+            return global_sym;
+        }
+        return NULL;
     }
 
     void *sym = real_dlsym(RTLD_NEXT, symbol);

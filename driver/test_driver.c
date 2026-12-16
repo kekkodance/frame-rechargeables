@@ -278,9 +278,10 @@ static void test_openvr_lifecycle(void) {
     assert(query_container_kind(&g_mock_props, 404) == DEV_UNKNOWN);
     g_mock_read_fail_untouched = false;
 
-    /* Reusing container 101 for a non-Frame device must clear DEV_FRAME_CTRL and cached battery */
+    /* Reusing container 101 for a non-Frame device must clear DEV_FRAME_CTRL and cached battery
+     * even while vrserver's pre-write property store still reports "frame_controller". */
     g_chemistry = CHEM_NIMH;
-    g_mock_read_ctrl_type = "knuckles";
+    g_mock_read_ctrl_type = "frame_controller";
     const char other_ctrl[] = "knuckles";
     float raw_reused = 0.375f;
     PropertyWrite_t reuse_batch[2];

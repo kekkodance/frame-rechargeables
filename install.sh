@@ -154,7 +154,7 @@ resolve_latest_version() {
         prefix_lc="$(printf 'https://github.com/%s/releases/tag/' "$REPO" | tr '[:upper:]' '[:lower:]')"
         case "$eff_lc" in
             "${prefix_lc}"*)
-                cand="${eff##*/}"
+                cand="${eff#*/releases/tag/}"
                 case "$cand" in
                     *[!A-Za-z0-9._-]*|*..*|v) ;;
                     v*) resolved="$cand" ;;

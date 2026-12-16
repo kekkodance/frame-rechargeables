@@ -1895,21 +1895,21 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
                                         "Rejecting update request {}: {}",
                                         tag_owned, err_msg
                                     ));
-                                    state_clone.updating.store(false, Ordering::SeqCst);
                                     state_clone.push_status("error", &err_msg);
+                                    state_clone.updating.store(false, Ordering::SeqCst);
                                     return;
                                 }
 
                                 match run_verified_update(&tag_owned, &state_clone) {
                                     Ok(()) => {
                                         log(&format!("Update to {} completed", tag_owned));
-                                        state_clone.updating.store(false, Ordering::SeqCst);
                                         state_clone.push_status("complete", &tag_owned);
+                                        state_clone.updating.store(false, Ordering::SeqCst);
                                     }
                                     Err(e) => {
                                         log(&format!("Update to {} failed: {}", tag_owned, e));
-                                        state_clone.updating.store(false, Ordering::SeqCst);
                                         state_clone.push_status("error", &e);
+                                        state_clone.updating.store(false, Ordering::SeqCst);
                                     }
                                 }
                             });
