@@ -11,6 +11,7 @@ Fixes Steam Frame's controller battery percentage reporting for rechargeable Ni-
 - **Tiny native footprint**: small `LD_PRELOAD` library + static Rust binary
 - **Resistant to updates**: hooks only the frozen OpenVR `IVRProperties_001` ABI and dynamically locates Steam's React components
 - **Fast switching**: flipping Alkaline ↔ Ni-MH updates battery percentages immediately without restarting
+- **Native update alerts**: checks for new releases and lets you update straight from a SteamOS notification inside the headset
 
 > [!WARNING]  
 > This tool is ***not*** intended to be used with **Li-Ion 1.5V** rechargeable batteries, as those will report correctly <ins>by themselves.</ins>
@@ -36,6 +37,7 @@ Then in the headset, open **Settings → Controller → Steam Frame Controllers 
 2. **[ui/src/main.rs](ui/src/main.rs)** + **[ui/inject.js](ui/inject.js)** → `frame-rechargeables-ui`
    - Zero-dependency static `aarch64` Rust binary
    - Connects to Steam's built-in local CEF debug port (`127.0.0.1:8080`) and injects a native SteamOS `DropdownItem` right below **Battery** on the Steam Frame Controllers page.
+   - Checks GitHub Releases daily and dispatches a native SteamOS update notification. Selecting it opens a native confirmation prompt and installs release via `systemd-run`.
 
 ## Uninstall (removes all traces)
 
@@ -56,11 +58,14 @@ Or offline from the headset:
 To build locally:
 
 ```sh
-# On Linux with gcc-aarch64-linux-gnu + rustup target add aarch64-unknown-linux-musl:
+# On aarch64 Linux (or x86_64 Linux with gcc-aarch64-linux-gnu) + rustup target add aarch64-unknown-linux-musl:
 make aarch64
 
 # Or on Windows/macOS/Linux with Zig:
 make aarch64-zig
+
+# Run tests (script syntax, driver + RTLD_NEXT tests, cargo clippy + cargo test):
+make test
 ```
 
 ## License
