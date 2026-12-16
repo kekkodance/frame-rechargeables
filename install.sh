@@ -271,9 +271,10 @@ fi
 
 # 5. Install steamvr.service systemd user drop-in (preserving any existing LD_PRELOAD)
 OUR_SO="${INSTALL_DIR}/libframe_rechargeables.so"
-STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
-if [ -f "$STEAMVR_DROPIN" ]; then
-    rm -f "$STEAMVR_DROPIN"
+STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/zz-frame-rechargeables.conf"
+LEGACY_STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
+if [ -f "$STEAMVR_DROPIN" ] || [ -f "$LEGACY_STEAMVR_DROPIN" ]; then
+    rm -f "$STEAMVR_DROPIN" "$LEGACY_STEAMVR_DROPIN"
     systemctl_user daemon-reload 2>/dev/null || true
 fi
 EXISTING_PRELOAD=""

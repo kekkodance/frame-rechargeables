@@ -5,7 +5,8 @@ INSTALL_DIR="${HOME}/.local/share/frame-rechargeables"
 CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/frame-rechargeables"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
 STEAMVR_DROPIN_DIR="${SYSTEMD_USER_DIR}/steamvr.service.d"
-STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
+STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/zz-frame-rechargeables.conf"
+LEGACY_STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
 UI_SERVICE="${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service"
 
 # ANSI colors (disabled if NO_COLOR is set or stdout is not a terminal)
@@ -79,7 +80,7 @@ systemctl_user disable --now frame-rechargeables-ui.service 2>/dev/null || true
 pkill -f "${INSTALL_DIR}/frame-rechargeables-ui" 2>/dev/null || true
 
 log "Removing systemd units and drop-ins..."
-rm -f "$UI_SERVICE" "$STEAMVR_DROPIN"
+rm -f "$UI_SERVICE" "$STEAMVR_DROPIN" "$LEGACY_STEAMVR_DROPIN"
 rmdir "$STEAMVR_DROPIN_DIR" 2>/dev/null || true
 
 log "Removing binaries, cached files, and config..."

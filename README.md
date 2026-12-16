@@ -29,7 +29,7 @@ Then in the headset, open **Settings → Controller → Steam Frame Controllers 
 ## How does it work?
 
 1. **[driver/frame_rechargeables.c](driver/frame_rechargeables.c)** → `libframe_rechargeables.so`
-   - Loaded into `vrserver` via `~/.config/systemd/user/steamvr.service.d/frame-rechargeables.conf`
+   - Loaded into `vrserver` via `~/.config/systemd/user/steamvr.service.d/zz-frame-rechargeables.conf`
    - Intercepts `driver_cv.so`'s `IVRProperties_001::WritePropertyBatch` calls for Steam Frame controller containers only.
    - Valve's `driver_cv.so` maps controller voltage packet `0x23` (`voltage_mv`) linearly from `1100 mV` (0%) to `1500 mV` (100%). In `nimh` mode, `libframe_rechargeables.so` recovers `mV = 1100 + pct * 400` and applies a Ni-MH discharge curve (`1100 mV → 1%`, `1250 mV → 50%`, `1350 mV → 100%`).
    - Watches `~/.config/frame-rechargeables/chemistry` with `inotify` and immediately replays cached readings on change.
