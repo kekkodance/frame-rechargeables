@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Sync crate version with release tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -73,6 +75,37 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          else
+            PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*' --exclude='*-*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          fi
+
+          if [ -n "$PREV_TAG" ]; then
+            COMMITS="$(git log "${PREV_TAG}..${GITHUB_REF_NAME}" --no-merges --pretty=format:'- %s (%h)')"
+            if [ -z "$COMMITS" ]; then
+              COMMITS="$(git log "${PREV_TAG}..${GITHUB_REF_NAME}" --pretty=format:'- %s (%h)')"
+            fi
+          else
+            COMMITS="$(git log "${GITHUB_REF_NAME}" --no-merges --pretty=format:'- %s (%h)')"
+          fi
+
+          {
+            echo "## Changes"
+            echo ""
+            if [ -n "$COMMITS" ]; then
+              echo "$COMMITS"
+            else
+              echo "- No commit changes recorded."
+            fi
+            if [ -n "$PREV_TAG" ]; then
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${GITHUB_REF_NAME}"
+            fi
+          } > /tmp/release-notes.md
+
+          cat /tmp/release-notes.md
+
           RELEASE_ARGS=(
             dist/libframe_rechargeables.so
             dist/frame-rechargeables-ui
@@ -80,7 +113,7 @@ jobs:
             install.sh
             uninstall.sh
             --title "${GITHUB_REF_NAME}"
-            --generate-notes
+            --notes-file /tmp/release-notes.md
           )
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
             RELEASE_ARGS+=(--prerelease)
