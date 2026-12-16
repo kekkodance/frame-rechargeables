@@ -871,7 +871,6 @@ __attribute__((visibility("default")))
 void *dlsym(void *handle, const char *symbol) {
     void *(*real_dlsym)(void *, const char *) = get_real_dlsym();
     if (!real_dlsym) return NULL;
-    if (!symbol) return real_dlsym(handle, symbol);
     if (handle == RTLD_NEXT) {
         void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
         return resolve_rtld_next_from_caller(caller, symbol, real_dlsym);
