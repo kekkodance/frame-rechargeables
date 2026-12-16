@@ -11,9 +11,6 @@
 
   const INITIAL_CHEM = "__INITIAL_CHEMISTRY__";
 
-  if (typeof window.__frameRechargeablesChemistry !== "string") {
-    window.__frameRechargeablesChemistry = INITIAL_CHEM === "alkaline" ? "alkaline" : "nimh";
-  }
   if (!window.__frameRechargeablesListeners) {
     window.__frameRechargeablesListeners = new Set();
   }
@@ -32,6 +29,7 @@
     window.__frameRechargeablesUpdateFromHost(INITIAL_CHEM);
     return;
   }
+  window.__frameRechargeablesChemistry = INITIAL_CHEM === "alkaline" ? "alkaline" : "nimh";
   window.__frameRechargeablesInstalled = true;
 
   const LOG = "[frame-rechargeables-ui]";
@@ -263,15 +261,15 @@
       return true;
     }
 
-    function patchedJsx(type, props, key) {
-      return origJsx(maybeWrapType(type), props, key);
+    function patchedJsx(type, props, ...rest) {
+      return origJsx(maybeWrapType(type), props, ...rest);
     }
     patchedJsx.__frameRechargeablesPatched = true;
 
     let ok = setModuleProp(jsxMod, "jsx", patchedJsx);
     if (typeof origJsxs === "function") {
-      function patchedJsxs(type, props, key) {
-        return origJsxs(maybeWrapType(type), props, key);
+      function patchedJsxs(type, props, ...rest) {
+        return origJsxs(maybeWrapType(type), props, ...rest);
       }
       patchedJsxs.__frameRechargeablesPatched = true;
       ok = setModuleProp(jsxMod, "jsxs", patchedJsxs) && ok;
@@ -390,6 +388,9 @@
         continue;
       }
 
+      if (!ReactMod && isReactObject(mod)) {
+        ReactMod = mod;
+      }
       if (!DropdownItemComp) {
         inspectExportsForDropdown(mod);
         if (mod.default) inspectExportsForDropdown(mod.default);
@@ -527,10 +528,7 @@
   }
 
   function BatteryChemistryRow(props) {
-    const initial = findDropdownItemSync();
-    const stateTuple = ReactMod.useState(function () {
-      return initial;
-    });
+    const stateTuple = ReactMod.useState(findDropdownItemSync);
     const DropdownItem = stateTuple[0] || DropdownItemComp;
     const setLocalDropdown = stateTuple[1];
 
@@ -645,17 +643,28 @@
 
   let attempts = 0;
   function scheduleInstallAttempt() {
-    attemptInstall().then(function (ok) {
-      if (ok) return;
-      attempts++;
-      if (attempts > 120) {
-        disconnectPerfObserver();
-        window.__frameRechargeablesInstalled = false;
-        console.warn(LOG, "Timed out waiting for SteamUI React/jsx-runtime");
-        return;
-      }
-      setTimeout(scheduleInstallAttempt, 500);
-    });
+    attemptInstall()
+      .then(function (ok) {
+        if (ok) return;
+        attempts++;
+        if (attempts > 120) {
+          disconnectPerfObserver();
+          window.__frameRechargeablesInstalled = false;
+          console.warn(LOG, "Timed out waiting for SteamUI React/jsx-runtime");
+          return;
+        }
+        setTimeout(scheduleInstallAttempt, 500);
+      })
+      .catch(function (err) {
+        console.error(LOG, "Install attempt failed:", err);
+        attempts++;
+        if (attempts > 120) {
+          disconnectPerfObserver();
+          window.__frameRechargeablesInstalled = false;
+          return;
+        }
+        setTimeout(scheduleInstallAttempt, 500);
+      });
   }
   scheduleInstallAttempt();
 })();

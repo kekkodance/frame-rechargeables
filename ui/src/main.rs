@@ -581,7 +581,12 @@ fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
         }
 
         if let Some(hdr_end) = hdr_end_opt {
-            if let Some(cl) = content_len {
+            if is_chunked {
+                if let Some(decoded) = decode_chunked(&raw[hdr_end..]) {
+                    decoded_chunked = Some(decoded);
+                    break;
+                }
+            } else if let Some(cl) = content_len {
                 if cl as u64 > MAX_HTTP_RESPONSE_LEN {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -589,11 +594,6 @@ fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
                     ));
                 }
                 if raw.len() >= hdr_end.saturating_add(cl) {
-                    break;
-                }
-            } else if is_chunked {
-                if let Some(decoded) = decode_chunked(&raw[hdr_end..]) {
-                    decoded_chunked = Some(decoded);
                     break;
                 }
             }

@@ -10,11 +10,15 @@ static int g_mock_cleanup_props_calls = 0;
 static IVRPropertiesObj *g_driver_cached_props = NULL;
 
 static const char *g_mock_read_ctrl_type = NULL;
+static bool g_mock_read_fail_untouched = false;
 
 static ETrackedPropertyError mock_ReadPropertyBatch(void *self, PropertyContainerHandle_t ulContainer,
                                                     PropertyRead_t *pBatch, uint32_t unCount) {
     (void)self;
     (void)ulContainer;
+    if (g_mock_read_fail_untouched) {
+        return 9;
+    }
     for (uint32_t i = 0; i < unCount; i++) {
         if (g_mock_read_ctrl_type && pBatch[i].prop == Prop_ControllerType_String && pBatch[i].pvBuffer) {
             snprintf((char *)pBatch[i].pvBuffer, pBatch[i].unBufferSize, "%s", g_mock_read_ctrl_type);
@@ -264,6 +268,11 @@ static void test_openvr_lifecycle(void) {
     assert(g_driver_cached_props->vtable->WritePropertyBatch(g_driver_cached_props, 303, &other_batch, 1) == 0);
     assert(fabsf(g_mock_last_written - 0.375f) < 1e-6f);
     g_mock_read_ctrl_type = NULL;
+
+    /* Batch-level ReadPropertyBatch failure leaving entries untouched must yield DEV_UNKNOWN, not DEV_OTHER */
+    g_mock_read_fail_untouched = true;
+    assert(query_container_kind(&g_mock_props, 404) == DEV_UNKNOWN);
+    g_mock_read_fail_untouched = false;
 
     /* Fill container table past MAX_CONTAINERS and verify DEV_FRAME_CTRL entries survive */
     pthread_mutex_lock(&g_lock);

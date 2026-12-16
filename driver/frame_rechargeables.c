@@ -333,16 +333,19 @@ static DeviceKind query_container_kind(IVRPropertiesObj *real_props, PropertyCon
     reads[0].pvBuffer = ctrl_type;
     reads[0].unBufferSize = sizeof(ctrl_type) - 1;
     reads[0].unTag = k_unStringPropertyTag;
+    reads[0].eError = 1;
 
     reads[1].prop = Prop_ModelNumber_String;
     reads[1].pvBuffer = model_num;
     reads[1].unBufferSize = sizeof(model_num) - 1;
     reads[1].unTag = k_unStringPropertyTag;
+    reads[1].eError = 1;
 
     reads[2].prop = Prop_RenderModelName_String;
     reads[2].pvBuffer = render_model;
     reads[2].unBufferSize = sizeof(render_model) - 1;
     reads[2].unTag = k_unStringPropertyTag;
+    reads[2].eError = 1;
 
     real_props->vtable->ReadPropertyBatch(real_props, c, reads, 3);
 
@@ -355,7 +358,9 @@ static DeviceKind query_container_kind(IVRPropertiesObj *real_props, PropertyCon
     if (reads[2].eError == 0 && string_indicates_frame_controller(render_model, sizeof(render_model) - 1)) {
         return DEV_FRAME_CTRL;
     }
-    if (reads[0].eError == 0 || reads[1].eError == 0 || reads[2].eError == 0) {
+    if ((reads[0].eError == 0 && ctrl_type[0] != '\0') ||
+        (reads[1].eError == 0 && model_num[0] != '\0') ||
+        (reads[2].eError == 0 && render_model[0] != '\0')) {
         return DEV_OTHER;
     }
     return DEV_UNKNOWN;
@@ -463,7 +468,10 @@ static void *config_watcher_thread(void *arg) {
             }
             for (ssize_t off = 0; off + (ssize_t)sizeof(struct inotify_event) <= len; ) {
                 const struct inotify_event *ev = (const struct inotify_event *)(evbuf + off);
-                if (ev->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) {
+                if (ev->wd == wd && (ev->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF))) {
+                    if (!(ev->mask & IN_IGNORED)) {
+                        inotify_rm_watch(fd, wd);
+                    }
                     wd = -1;
                 }
                 off += (ssize_t)(sizeof(struct inotify_event) + ev->len);
@@ -480,13 +488,16 @@ static void *config_watcher_thread(void *arg) {
 static void start_watcher_once(void) {
     pthread_mutex_lock(&g_lock);
     if (!g_watcher_started) {
-        g_watcher_started = true;
         g_chemistry = read_chemistry_file();
-        fprintf(stderr, "[frame-rechargeables] Active (chemistry=%s, config=%s)\n",
-                g_chemistry == CHEM_NIMH ? "nimh" : "alkaline", g_config_path);
         pthread_t tid;
-        if (pthread_create(&tid, NULL, config_watcher_thread, NULL) == 0) {
+        int rc = pthread_create(&tid, NULL, config_watcher_thread, NULL);
+        if (rc == 0) {
+            g_watcher_started = true;
             pthread_detach(tid);
+            fprintf(stderr, "[frame-rechargeables] Active (chemistry=%s, config=%s)\n",
+                    g_chemistry == CHEM_NIMH ? "nimh" : "alkaline", g_config_path);
+        } else {
+            fprintf(stderr, "[frame-rechargeables] Failed to start config watcher thread (err=%d)\n", rc);
         }
     }
     pthread_mutex_unlock(&g_lock);
@@ -773,7 +784,7 @@ static void frame_rechargeables_init(void) {
     }
 }
 
-#define MAX_RTLD_NEXT_CANDIDATES 64
+#define MAX_RTLD_NEXT_CANDIDATES 256
 
 typedef struct {
     uintptr_t base;

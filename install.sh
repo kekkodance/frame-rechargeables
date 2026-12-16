@@ -51,9 +51,10 @@ die() {
 
 systemctl_user() {
     USER_RUNTIME_DIR="/run/user/$(id -u)"
-    if [ -S "${USER_RUNTIME_DIR}/bus" ] && [ "${XDG_RUNTIME_DIR:-}" != "$USER_RUNTIME_DIR" ]; then
+    USER_BUS_ADDR="unix:path=${USER_RUNTIME_DIR}/bus"
+    if [ -S "${USER_RUNTIME_DIR}/bus" ] && { [ "${XDG_RUNTIME_DIR:-}" != "$USER_RUNTIME_DIR" ] || [ "${DBUS_SESSION_BUS_ADDRESS:-}" != "$USER_BUS_ADDR" ]; }; then
         XDG_RUNTIME_DIR="$USER_RUNTIME_DIR" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=${USER_RUNTIME_DIR}/bus" \
+        DBUS_SESSION_BUS_ADDRESS="$USER_BUS_ADDR" \
             systemctl --user "$@"
     else
         systemctl --user "$@"
@@ -70,6 +71,7 @@ cleanup() {
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
@@ -242,6 +244,7 @@ atomic_install "${TMP_DIR}/frame-rechargeables-ui" "${INSTALL_DIR}/frame-recharg
 if [ -s "${TMP_DIR}/uninstall.sh" ]; then
     atomic_install "${TMP_DIR}/uninstall.sh" "${INSTALL_DIR}/uninstall.sh"
 fi
+cleanup
 
 # 4. Initialize default chemistry if not already configured
 if [ ! -f "${CONFIG_DIR}/chemistry" ]; then
@@ -250,6 +253,11 @@ fi
 
 # 5. Install steamvr.service systemd user drop-in (preserving any existing LD_PRELOAD)
 OUR_SO="${INSTALL_DIR}/libframe_rechargeables.so"
+STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
+if [ -f "$STEAMVR_DROPIN" ]; then
+    rm -f "$STEAMVR_DROPIN"
+    systemctl_user daemon-reload 2>/dev/null || true
+fi
 EXISTING_PRELOAD=""
 RAW_ENV="$(systemctl_user show -p Environment --value steamvr.service 2>/dev/null || true)"
 if [ -n "$RAW_ENV" ]; then
@@ -263,6 +271,9 @@ if [ -n "$RAW_ENV" ]; then
         OLD_IFS="$IFS"
         IFS=': '
         for item in $PRELOAD_VAL; do
+            case "$item" in
+                /*) [ -f "$item" ] || continue ;;
+            esac
             if [ -n "$item" ] && [ "$item" != "$OUR_SO" ]; then
                 EXISTING_PRELOAD="${EXISTING_PRELOAD:+${EXISTING_PRELOAD}:}${item}"
             fi
@@ -271,9 +282,9 @@ if [ -n "$RAW_ENV" ]; then
         set +f
     fi
 fi
-NEW_LD_PRELOAD="${EXISTING_PRELOAD:+${EXISTING_PRELOAD}:}${OUR_SO}"
+NEW_LD_PRELOAD="${OUR_SO}${EXISTING_PRELOAD:+:${EXISTING_PRELOAD}}"
 
-cat > "${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf" <<EOF
+cat > "$STEAMVR_DROPIN" <<EOF
 [Service]
 Environment="LD_PRELOAD=${NEW_LD_PRELOAD}"
 EOF
@@ -319,9 +330,13 @@ if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
     else
         trap 'printf "\n"; log "Skipped SteamVR restart. Reboot or restart SteamVR later to apply."; cleanup; exit 0' INT
         printf '%sPress Enter to restart SteamVR now (or Ctrl+C to do it later)...%s ' "${C_YELLOW}${C_BOLD}" "$C_RESET"
-        read -r _ </dev/tty || true
-        log "Restarting steamvr.service..."
-        systemctl_user restart steamvr.service || true
+        if read -r _ </dev/tty; then
+            log "Restarting steamvr.service..."
+            systemctl_user restart steamvr.service || true
+        else
+            printf '\n'
+            log "Skipped SteamVR restart. Reboot or restart SteamVR later to apply."
+        fi
     fi
 else
     printf '\n'

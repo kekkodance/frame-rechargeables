@@ -37,9 +37,10 @@ warn() {
 
 systemctl_user() {
     USER_RUNTIME_DIR="/run/user/$(id -u)"
-    if [ -S "${USER_RUNTIME_DIR}/bus" ] && [ "${XDG_RUNTIME_DIR:-}" != "$USER_RUNTIME_DIR" ]; then
+    USER_BUS_ADDR="unix:path=${USER_RUNTIME_DIR}/bus"
+    if [ -S "${USER_RUNTIME_DIR}/bus" ] && { [ "${XDG_RUNTIME_DIR:-}" != "$USER_RUNTIME_DIR" ] || [ "${DBUS_SESSION_BUS_ADDRESS:-}" != "$USER_BUS_ADDR" ]; }; then
         XDG_RUNTIME_DIR="$USER_RUNTIME_DIR" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=${USER_RUNTIME_DIR}/bus" \
+        DBUS_SESSION_BUS_ADDRESS="$USER_BUS_ADDR" \
             systemctl --user "$@"
     else
         systemctl --user "$@"
@@ -77,8 +78,12 @@ if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
     else
         trap 'printf "\n"; log "Skipped SteamVR restart. Reboot or restart SteamVR later to finish unloading."; exit 0' INT
         printf '%sPress Enter to restart SteamVR now (or Ctrl+C to do it later)...%s ' "${C_YELLOW}${C_BOLD}" "$C_RESET"
-        read -r _ </dev/tty || true
-        log "Restarting steamvr.service..."
-        systemctl_user restart steamvr.service || true
+        if read -r _ </dev/tty; then
+            log "Restarting steamvr.service..."
+            systemctl_user restart steamvr.service || true
+        else
+            printf '\n'
+            log "Skipped SteamVR restart. Reboot or restart SteamVR later to finish unloading."
+        fi
     fi
 fi
