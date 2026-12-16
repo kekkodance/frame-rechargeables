@@ -227,7 +227,7 @@ if [ "$DOWNLOADED_SO" = "1" ] || [ "$DOWNLOADED_UI" = "1" ] || [ "$DOWNLOADED_UN
                 || die "SHA-256 checksum verification failed!"
         fi
     else
-        warn "sha256sum not found; skipping checksum verification."
+        die "sha256sum not found; cannot verify downloaded release files."
     fi
 fi
 

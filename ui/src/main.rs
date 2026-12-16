@@ -1329,18 +1329,62 @@ fn spawn_update_checker(state: Arc<SharedUpdateState>) {
     });
 }
 
+fn random_hex_16() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        let mut f = fs::File::open("/dev/urandom")
+            .map_err(|e| format!("failed to open /dev/urandom: {}", e))?;
+        f.read_exact(&mut bytes)
+            .map_err(|e| format!("failed to read /dev/urandom: {}", e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let nonce = next_nonce_bytes();
+        bytes.copy_from_slice(&nonce[..16]);
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    Ok(hex)
+}
+
+fn create_secure_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = env::temp_dir();
+    let builder = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        }
+        #[cfg(not(unix))]
+        {
+            fs::DirBuilder::new()
+        }
+    };
+    for _ in 0..16 {
+        let suffix = random_hex_16()?;
+        let candidate = base.join(format!("{}-{}", prefix, suffix));
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create temp dir: {}", e)),
+        }
+    }
+    Err("failed to create unique temp dir after retries".to_string())
+}
+
 fn run_verified_update(tag: &str, tx: &mpsc::Sender<(String, String)>) -> Result<(), String> {
     static UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
     let repo = update_repo();
     let base = format!("https://github.com/{}/releases/download/{}", repo, tag);
 
-    let tmp_dir = env::temp_dir().join(format!(
-        "frame-rechargeables-update-{}-{}",
-        std::process::id(),
-        seq
-    ));
-    fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {}", e))?;
+    let tmp_dir = create_secure_temp_dir("frame-rechargeables-update")?;
 
     let cleanup_tmp = |dir: &Path| {
         let _ = fs::remove_dir_all(dir);
@@ -2036,5 +2080,22 @@ mod tests {
         let promoted = select_best_release_from_json(with_stable, &pre_cur, true).unwrap();
         assert_eq!(promoted.tag, "v0.1.6");
         assert!(!promoted.is_prerelease);
+    }
+
+    #[test]
+    fn test_create_secure_temp_dir() {
+        let dir1 = create_secure_temp_dir("frame-rechargeables-test").expect("dir1");
+        let dir2 = create_secure_temp_dir("frame-rechargeables-test").expect("dir2");
+        assert_ne!(dir1, dir2);
+        assert!(dir1.is_dir());
+        assert!(dir2.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dir1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }
