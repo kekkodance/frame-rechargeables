@@ -13,9 +13,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dlfcn.h>
-#include <elf.h>
 #include <errno.h>
-#include <link.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -143,19 +141,22 @@ typedef struct {
 
 #ifndef FRAME_RECHARGEABLES_UNIT_TEST
 static bool g_is_vrserver = false;
-static void *(*g_real_dlsym)(void *, const char *) = NULL;
+__attribute__((visibility("hidden"), used))
+void *(*g_real_dlsym)(void *, const char *) = NULL;
 #endif
 static void *(*g_real_factory)(const char *, int *) = NULL;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_replay_needed = false;
 static BatteryChemistry g_chemistry = CHEM_NIMH;
+static uint64_t g_chem_gen = 0;
 static char g_config_dir[512];
 static char g_config_path[576];
 static bool g_watcher_started = false;
 
 static TrackedContainer g_containers[MAX_CONTAINERS];
 static int g_container_count = 0;
+static int g_evict_cursor = 0;
 
 /* Wrapper objects */
 typedef struct {
@@ -204,7 +205,7 @@ static void init_config_paths(void) {
 }
 
 static BatteryChemistry read_chemistry_file(void) {
-    FILE *f = fopen(g_config_path, "r");
+    FILE *f = fopen(g_config_path, "re");
     if (!f) {
         return CHEM_NIMH;
     }
@@ -321,7 +322,12 @@ static TrackedContainer *find_or_add_container_locked(PropertyContainerHandle_t 
             return tc;
         }
     }
-    return NULL;
+    TrackedContainer *tc = &g_containers[g_evict_cursor];
+    g_evict_cursor = (g_evict_cursor + 1) % MAX_CONTAINERS;
+    memset(tc, 0, sizeof(*tc));
+    tc->container = c;
+    tc->kind = DEV_UNKNOWN;
+    return tc;
 }
 
 static DeviceKind query_container_kind(IVRPropertiesObj *real_props, PropertyContainerHandle_t c) {
@@ -417,6 +423,7 @@ static void sync_chemistry_from_disk(void) {
     pthread_mutex_lock(&g_lock);
     if (next != g_chemistry) {
         g_chemistry = next;
+        __atomic_add_fetch(&g_chem_gen, 1, __ATOMIC_RELEASE);
         changed = true;
     }
     pthread_mutex_unlock(&g_lock);
@@ -434,7 +441,7 @@ static void *config_watcher_thread(void *arg) {
     int fd = inotify_init1(IN_CLOEXEC);
     int wd = -1;
     const uint32_t watch_mask =
-        IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF;
+        IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF;
     if (fd >= 0) {
         wd = inotify_add_watch(fd, g_config_dir, watch_mask);
         if (wd >= 0) {
@@ -600,6 +607,7 @@ static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContai
 
     pthread_mutex_lock(&g_lock);
     BatteryChemistry chem = g_chemistry;
+    uint64_t chem_gen = __atomic_load_n(&g_chem_gen, __ATOMIC_ACQUIRE);
     tc = find_or_add_container_locked(ulContainer);
     for (uint32_t i = 0; i < unCount; i++) {
         PropertyWrite_t *e = &batch_copy[i];
@@ -623,6 +631,10 @@ static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContai
     pthread_mutex_unlock(&g_lock);
 
     ETrackedPropertyError res = real->vtable->WritePropertyBatch(real, ulContainer, batch_copy, unCount);
+
+    if (__atomic_load_n(&g_chem_gen, __ATOMIC_ACQUIRE) != chem_gen) {
+        __atomic_store_n(&g_replay_needed, true, __ATOMIC_RELEASE);
+    }
 
     for (uint32_t i = 0; i < unCount; i++) {
         pBatch[i].eError = batch_copy[i].eError;
@@ -705,6 +717,7 @@ static void provider_Cleanup(void *self) {
     __atomic_store_n(&g_wrapped_props.real, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_wrapped_context.real, NULL, __ATOMIC_RELEASE);
     g_container_count = 0;
+    g_evict_cursor = 0;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -771,7 +784,8 @@ static void *wrapped_HmdDriverFactory(const char *pInterfaceName, int *pReturnCo
 
 /* ---- Dynamic linker hooks ---- */
 
-static void *(*get_real_dlsym(void))(void *, const char *) {
+__attribute__((visibility("hidden"), used, noinline))
+void *(*get_real_dlsym(void))(void *, const char *) {
     void *(*fn)(void *, const char *) = __atomic_load_n(&g_real_dlsym, __ATOMIC_ACQUIRE);
     if (!fn) {
         fn = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
@@ -785,95 +799,20 @@ static void *(*get_real_dlsym(void))(void *, const char *) {
     return fn;
 }
 
-#define MAX_STARTUP_OBJS 512
-#define RTLD_BATCH_CAP   32
-#define RTLD_BATCH_ARENA 4096
-
-typedef struct {
-    uintptr_t base;
-    uintptr_t text_start;
-    uintptr_t text_end;
-} StartupObj;
-
-static StartupObj     g_startup_objs[MAX_STARTUP_OBJS];
-static size_t         g_startup_count = 0;
-static int            g_self_startup_idx = -1;
-static bool           g_has_preload_before_self = false;
-static pthread_once_t g_startup_once = PTHREAD_ONCE_INIT;
-
-static bool addr_in_phdr(const struct dl_phdr_info *info, uintptr_t addr) {
-    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
-        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-        if (ph->p_type != PT_LOAD) continue;
-        uintptr_t start = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
-        uintptr_t end = start + (uintptr_t)ph->p_memsz;
-        if (addr >= start && addr < end) {
-            return true;
+__attribute__((visibility("hidden"), used, noinline))
+void *dlsym_non_next(void *handle, const char *symbol) {
+    void *(*real_dlsym)(void *, const char *) = get_real_dlsym();
+    if (!real_dlsym) return NULL;
+    void *sym = real_dlsym(handle, symbol);
+    if (__atomic_load_n(&g_is_vrserver, __ATOMIC_ACQUIRE) &&
+        sym && symbol && strcmp(symbol, "HmdDriverFactory") == 0) {
+        Dl_info info;
+        if (dladdr(sym, &info) && info.dli_fname && path_basename_eq(info.dli_fname, "driver_cv.so")) {
+            __atomic_store_n(&g_real_factory, (void *(*)(const char *, int *))sym, __ATOMIC_RELEASE);
+            return (void *)wrapped_HmdDriverFactory;
         }
     }
-    return false;
-}
-
-static int record_startup_objs_cb(struct dl_phdr_info *info, size_t size, void *data) {
-    (void)size;
-    (void)data;
-    if (g_startup_count >= MAX_STARTUP_OBJS) {
-        return 1;
-    }
-    uintptr_t lo = UINTPTR_MAX;
-    uintptr_t hi = 0;
-    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
-        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-        if (ph->p_type != PT_LOAD) continue;
-        uintptr_t s = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
-        uintptr_t e = s + (uintptr_t)ph->p_memsz;
-        if (s < lo) lo = s;
-        if (e > hi) hi = e;
-    }
-    if (lo < hi) {
-        if (g_self_startup_idx < 0) {
-            if (addr_in_phdr(info, (uintptr_t)&g_wrapped_provider)) {
-                g_self_startup_idx = (int)g_startup_count;
-            } else if (info->dlpi_name && info->dlpi_name[0] &&
-                       strncmp(info->dlpi_name, "linux-vdso", 10) != 0) {
-                g_has_preload_before_self = true;
-            }
-        }
-        g_startup_objs[g_startup_count].base = (uintptr_t)info->dlpi_addr;
-        g_startup_objs[g_startup_count].text_start = lo;
-        g_startup_objs[g_startup_count].text_end = hi;
-        g_startup_count++;
-    }
-    return 0;
-}
-
-static void record_startup_objs_once(void) {
-    g_startup_count = 0;
-    g_self_startup_idx = -1;
-    g_has_preload_before_self = false;
-    dl_iterate_phdr(record_startup_objs_cb, NULL);
-}
-
-static void ensure_startup_objs_recorded(void) {
-    pthread_once(&g_startup_once, record_startup_objs_once);
-}
-
-static int find_startup_index(uintptr_t addr) {
-    for (size_t i = 0; i < g_startup_count; i++) {
-        if (addr >= g_startup_objs[i].text_start && addr < g_startup_objs[i].text_end) {
-            return (int)i;
-        }
-    }
-    return -1;
-}
-
-static bool is_startup_base(uintptr_t base) {
-    for (size_t i = 0; i < g_startup_count; i++) {
-        if (g_startup_objs[i].base == base) {
-            return true;
-        }
-    }
-    return false;
+    return sym;
 }
 
 static void strip_self_from_ld_preload(void) {
@@ -944,7 +883,6 @@ static void strip_self_from_ld_preload(void) {
 __attribute__((constructor))
 static void frame_rechargeables_init(void) {
     (void)get_real_dlsym();
-    ensure_startup_objs_recorded();
     char exe[512];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n > 0) {
@@ -957,201 +895,81 @@ static void frame_rechargeables_init(void) {
     }
 }
 
-typedef struct {
-    uintptr_t  caller_addr;
-    uintptr_t  self_addr;
-    bool       found_caller;
-    bool       skip_self;
-    bool       startup_only;
-    bool       has_more;
-    size_t     skip;
-    size_t     seen;
-    uintptr_t *bases;
-    uint16_t  *name_off;
-    char      *arena;
-    size_t     arena_used;
-    size_t     arena_cap;
-    size_t     count;
-    size_t     cap;
-} RtldNextWalk;
-
-static int collect_after_caller_cb(struct dl_phdr_info *info, size_t size, void *data) {
-    (void)size;
-    RtldNextWalk *w = (RtldNextWalk *)data;
-
-    if (!w->found_caller) {
-        if (addr_in_phdr(info, w->caller_addr)) {
-            w->found_caller = true;
-        }
-        return 0;
-    }
-
-    if (!info->dlpi_name || !info->dlpi_name[0]) {
-        return 0;
-    }
-    if (w->skip_self && addr_in_phdr(info, w->self_addr)) {
-        return 0;
-    }
-    if (w->startup_only && !is_startup_base((uintptr_t)info->dlpi_addr)) {
-        return 0;
-    }
-
-    if (w->seen < w->skip) {
-        w->seen++;
-        return 0;
-    }
-
-    size_t nlen = strlen(info->dlpi_name);
-    if (nlen + 1 > w->arena_cap) {
-        w->seen++;
-        return 0;
-    }
-    if (w->count >= w->cap || nlen + 1 > w->arena_cap - w->arena_used) {
-        w->has_more = true;
-        return 1;
-    }
-
-    w->bases[w->count] = (uintptr_t)info->dlpi_addr;
-    w->name_off[w->count] = (uint16_t)w->arena_used;
-    memcpy(w->arena + w->arena_used, info->dlpi_name, nlen + 1);
-    w->arena_used += nlen + 1;
-    w->count++;
-    w->seen++;
-    return 0;
-}
-
-__attribute__((noinline))
-static void *resolve_after_caller_slow(void *caller, const char *symbol,
-                                       void *(*real_dlsym)(void *, const char *),
-                                       bool startup_only) {
-    /* Paginated stack batch (~4.5 KiB total, zero heap, unbounded DSO count). */
-    uintptr_t bases[RTLD_BATCH_CAP];
-    uint16_t  name_off[RTLD_BATCH_CAP];
-    char      arena[RTLD_BATCH_ARENA];
-    size_t    skip = 0;
-
-    for (;;) {
-        RtldNextWalk walk;
-        memset(&walk, 0, sizeof(walk));
-        walk.caller_addr = (uintptr_t)caller;
-        walk.self_addr = (uintptr_t)&g_wrapped_provider;
-        walk.skip_self = (strcmp(symbol, "dlsym") == 0);
-        walk.startup_only = startup_only;
-        walk.skip = skip;
-        walk.bases = bases;
-        walk.name_off = name_off;
-        walk.arena = arena;
-        walk.arena_cap = sizeof(arena);
-        walk.cap = RTLD_BATCH_CAP;
-
-        dl_iterate_phdr(collect_after_caller_cb, &walk);
-
-        for (size_t i = 0; i < walk.count; i++) {
-            void *h = dlopen(arena + name_off[i], RTLD_LAZY | RTLD_NOLOAD);
-            if (!h) continue;
-            void *sym = real_dlsym(h, symbol);
-            if (sym) {
-                Dl_info sym_info;
-                if (dladdr(sym, &sym_info) && (uintptr_t)sym_info.dli_fbase == bases[i]) {
-                    dlclose(h);
-                    (void)dlerror();
-                    return sym;
-                }
-            }
-            dlclose(h);
-        }
-
-        if (!walk.has_more || walk.count == 0) {
-            return NULL;
-        }
-        skip = walk.seen;
-    }
-}
-
-static void *resolve_rtld_next_from_caller(void *caller, const char *symbol,
-                                           void *(*real_dlsym)(void *, const char *)) {
-    /* Fast path: libframe_rechargeables.so sits first in LD_PRELOAD, so
-     * real_dlsym(RTLD_NEXT, symbol) searches glibc's genuine global scope.
-     * - If another library was preloaded before ours and caller sits before us,
-     *   walk startup objects strictly after caller so intervening hooks run.
-     * - For dlopen()'d callers (not in g_startup_objs), if global-scope lookup
-     *   returns NULL, probe caller's own RTLD_LOCAL DT_NEEDED tree.
-     * - For startup/LD_PRELOAD callers, if sym landed in caller or an earlier
-     *   startup object, search only startup objects strictly after caller. */
-    ensure_startup_objs_recorded();
-
-    int caller_idx = find_startup_index((uintptr_t)caller);
-    if (caller_idx >= 0 && g_has_preload_before_self &&
-        g_self_startup_idx >= 0 && caller_idx < g_self_startup_idx) {
-        void *s = resolve_after_caller_slow(caller, symbol, real_dlsym, true);
-        if (s) return s;
-        void *global_sym = real_dlsym(RTLD_NEXT, symbol);
-        if (global_sym && find_startup_index((uintptr_t)global_sym) < 0) {
-            return global_sym;
-        }
-        return NULL;
-    }
-
-    void *sym = real_dlsym(RTLD_NEXT, symbol);
-    if (!sym) {
-        if (caller_idx < 0) {
-            Dl_info caller_info;
-            if (dladdr(caller, &caller_info) && caller_info.dli_fname && caller_info.dli_fname[0]) {
-                void *h = dlopen(caller_info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
-                if (h) {
-                    void *local_sym = real_dlsym(h, symbol);
-                    if (local_sym) {
-                        Dl_info sym_info;
-                        if (dladdr(local_sym, &sym_info) &&
-                            sym_info.dli_fbase != caller_info.dli_fbase) {
-                            dlclose(h);
-                            (void)dlerror();
-                            return local_sym;
-                        }
-                    }
-                    dlclose(h);
-                }
-            }
-        }
-        return NULL;
-    }
-
-    if (caller_idx >= 0) {
-        int sym_idx = find_startup_index((uintptr_t)sym);
-        if (sym_idx >= 0 && sym_idx <= caller_idx) {
-            return resolve_after_caller_slow(caller, symbol, real_dlsym, true);
-        }
-        return sym;
-    }
-
-    Dl_info caller_info;
-    Dl_info sym_info;
-    if (dladdr(caller, &caller_info) &&
-        dladdr(sym, &sym_info) &&
-        caller_info.dli_fbase == sym_info.dli_fbase) {
-        return resolve_after_caller_slow(caller, symbol, real_dlsym, false);
-    }
-    return sym;
-}
-
-__attribute__((visibility("default")))
-void *dlsym(void *handle, const char *symbol) {
-    void *(*real_dlsym)(void *, const char *) = get_real_dlsym();
-    if (!real_dlsym) return NULL;
-    if (handle == RTLD_NEXT) {
-        void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
-        return resolve_rtld_next_from_caller(caller, symbol, real_dlsym);
-    }
-    void *sym = real_dlsym(handle, symbol);
-    if (__atomic_load_n(&g_is_vrserver, __ATOMIC_ACQUIRE) &&
-        sym && strcmp(symbol, "HmdDriverFactory") == 0) {
-        Dl_info info;
-        if (dladdr(sym, &info) && info.dli_fname && path_basename_eq(info.dli_fname, "driver_cv.so")) {
-            __atomic_store_n(&g_real_factory, (void *(*)(const char *, int *))sym, __ATOMIC_RELEASE);
-            return (void *)wrapped_HmdDriverFactory;
-        }
-    }
-    return sym;
-}
+/*
+ * Tail-call trampoline for dlsym(RTLD_NEXT, symbol).
+ * By preserving the original return address register (x30 on aarch64, [rsp] on
+ * x86_64) and branching directly to glibc's real dlsym, glibc resolves RTLD_NEXT
+ * in the caller's exact link-map scope (RTLD_LOCAL, RTLD_GLOBAL, DT_NEEDED,
+ * multi-hop LD_PRELOAD, dlmopen, IFUNCs, and dlerror()) natively.
+ */
+#if defined(__aarch64__)
+__asm__(
+    ".pushsection .text.dlsym,\"ax\",@progbits\n"
+    ".align 2\n"
+    ".globl dlsym\n"
+    ".type dlsym, %function\n"
+    "dlsym:\n"
+    "    hint #34\n"
+    "    cmn x0, #1\n"
+    "    b.eq .Ldlsym_rtld_next\n"
+    "    b dlsym_non_next\n"
+    ".Ldlsym_rtld_next:\n"
+    "    adrp x16, g_real_dlsym\n"
+    "    add  x16, x16, :lo12:g_real_dlsym\n"
+    "    ldar x16, [x16]\n"
+    "    cbz  x16, .Ldlsym_rtld_next_cold\n"
+    "    br   x16\n"
+    ".Ldlsym_rtld_next_cold:\n"
+    "    stp  x29, x30, [sp, #-32]!\n"
+    "    mov  x29, sp\n"
+    "    stp  x0, x1, [sp, #16]\n"
+    "    bl   get_real_dlsym\n"
+    "    mov  x16, x0\n"
+    "    ldp  x0, x1, [sp, #16]\n"
+    "    ldp  x29, x30, [sp], #32\n"
+    "    cbz  x16, .Ldlsym_rtld_next_null\n"
+    "    br   x16\n"
+    ".Ldlsym_rtld_next_null:\n"
+    "    mov  x0, #0\n"
+    "    ret\n"
+    ".size dlsym, .-dlsym\n"
+    ".popsection\n"
+);
+#elif defined(__x86_64__)
+__asm__(
+    ".pushsection .text.dlsym,\"ax\",@progbits\n"
+    ".align 16\n"
+    ".globl dlsym\n"
+    ".type dlsym, @function\n"
+    "dlsym:\n"
+    "    endbr64\n"
+    "    cmpq $-1, %rdi\n"
+    "    je .Ldlsym_rtld_next\n"
+    "    jmp dlsym_non_next\n"
+    ".Ldlsym_rtld_next:\n"
+    "    movq g_real_dlsym(%rip), %rax\n"
+    "    testq %rax, %rax\n"
+    "    jz .Ldlsym_rtld_next_cold\n"
+    "    jmp *%rax\n"
+    ".Ldlsym_rtld_next_cold:\n"
+    "    pushq %rdi\n"
+    "    pushq %rsi\n"
+    "    subq $8, %rsp\n"
+    "    call get_real_dlsym\n"
+    "    addq $8, %rsp\n"
+    "    popq %rsi\n"
+    "    popq %rdi\n"
+    "    testq %rax, %rax\n"
+    "    jz .Ldlsym_rtld_next_null\n"
+    "    jmp *%rax\n"
+    ".Ldlsym_rtld_next_null:\n"
+    "    xorl %eax, %eax\n"
+    "    ret\n"
+    ".size dlsym, .-dlsym\n"
+    ".popsection\n"
+);
+#else
+#error "Unsupported architecture for RTLD_NEXT tail-call trampoline"
+#endif
 
 #endif /* FRAME_RECHARGEABLES_UNIT_TEST */

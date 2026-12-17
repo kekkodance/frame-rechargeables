@@ -8,6 +8,7 @@
 //! `~/.config/frame-rechargeables/chemistry`.
 
 use std::cmp::Ordering as CmpOrdering;
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -663,7 +664,7 @@ fn http_get_localhost(port: u16, path: &str) -> io::Result<String> {
                     break;
                 }
             } else if let Some(cl) = content_len {
-                if cl as u64 > MAX_HTTP_RESPONSE_LEN {
+                if (hdr_end as u64).saturating_add(cl as u64) > MAX_HTTP_RESPONSE_LEN {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "HTTP Content-Length too large",
@@ -712,6 +713,9 @@ fn parse_ws_url(url: &str) -> Option<(String, u16, String)> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
+    if path.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return None;
+    }
     let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
         let end_bracket = after_bracket.find(']')?;
         let host = after_bracket[..end_bracket].to_string();
@@ -1193,7 +1197,7 @@ struct SharedUpdateState {
     available: Mutex<Option<AvailableUpdate>>,
     updating: AtomicBool,
     active_phase: Mutex<Option<(String, String)>>,
-    pending_status: Mutex<Vec<(String, String)>>,
+    pending_status: Mutex<VecDeque<(String, String)>>,
 }
 
 impl SharedUpdateState {
@@ -1202,7 +1206,7 @@ impl SharedUpdateState {
             available: Mutex::new(None),
             updating: AtomicBool::new(false),
             active_phase: Mutex::new(None),
-            pending_status: Mutex::new(Vec::new()),
+            pending_status: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -1226,17 +1230,22 @@ impl SharedUpdateState {
         }
         if let Ok(mut queue) = self.pending_status.lock() {
             if queue.len() >= 16 {
-                queue.remove(0);
+                queue.pop_front();
             }
-            queue.push((status.to_string(), message.to_string()));
+            queue.push_back((status.to_string(), message.to_string()));
         }
     }
 
-    fn drain_statuses(&self) -> Vec<(String, String)> {
+    fn peek_status(&self) -> Option<(String, String)> {
+        self.pending_status
+            .lock()
+            .ok()
+            .and_then(|q| q.front().cloned())
+    }
+
+    fn pop_status(&self) {
         if let Ok(mut queue) = self.pending_status.lock() {
-            std::mem::take(&mut *queue)
-        } else {
-            Vec::new()
+            queue.pop_front();
         }
     }
 
@@ -1439,6 +1448,9 @@ fn spawn_update_checker(state: Arc<SharedUpdateState>) {
                     sleep_wall_clock(UPDATE_CHECK_INTERVAL);
                 }
                 Ok(None) => {
+                    if let Ok(mut guard) = state.available.lock() {
+                        *guard = None;
+                    }
                     retry_delay = UPDATE_RETRY_DELAY;
                     sleep_wall_clock(UPDATE_CHECK_INTERVAL);
                 }
@@ -1505,6 +1517,23 @@ fn create_secure_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     Err("failed to create unique temp dir after retries".to_string())
 }
 
+fn find_sha256sum_line<'a>(sums_text: &'a str, filename: &str) -> Option<&'a str> {
+    sums_text.lines().find(|line| {
+        let trimmed = line.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() <= 65 || !bytes[..64].iter().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let rest = &trimmed[64..];
+        if !rest.starts_with([' ', '\t']) {
+            return false;
+        }
+        let name = rest.trim_start_matches([' ', '\t']);
+        let name = name.strip_prefix('*').unwrap_or(name);
+        name == filename
+    })
+}
+
 fn extract_installer_error(err_log_path: &Path, status: std::process::ExitStatus) -> String {
     if let Ok(text) = fs::read_to_string(err_log_path) {
         if let Some(last_line) = text.lines().rev().find(|l| !l.trim().is_empty()) {
@@ -1569,12 +1598,7 @@ fn run_verified_update(tag: &str, update_state: &Arc<SharedUpdateState>) -> Resu
         cleanup_tmp(&tmp_dir);
         format!("failed to read SHA256SUMS.txt: {}", e)
     })?;
-    let install_sum_line = sums_text.lines().find(|line| {
-        let trimmed = line.trim();
-        trimmed.ends_with(" install.sh")
-            || trimmed.ends_with("\tinstall.sh")
-            || trimmed.ends_with(" *install.sh")
-    });
+    let install_sum_line = find_sha256sum_line(&sums_text, "install.sh");
     let Some(sum_line) = install_sum_line else {
         cleanup_tmp(&tmp_dir);
         return Err(format!("SHA256SUMS.txt for {} is missing install.sh entry", tag));
@@ -1703,7 +1727,8 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
     let mut last_chem = read_chemistry();
     let mut last_mtime = config_mtime();
     let mut last_config_poll = Instant::now();
-    let mut sent_update_tag: Option<String> = None;
+    let mut acked_update_tag: Option<String> = None;
+    let mut last_notify_attempt: Option<(String, Instant)> = None;
 
     let script = build_inject_script();
     let script_escaped = json_escape_str(&script);
@@ -1734,25 +1759,30 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
         "complete",
         &format!("v{}", env!("CARGO_PKG_VERSION")),
     )?;
+    if let Some((phase, active_tag)) = update_state.current_phase() {
+        push_update_status(&mut ws, &mut next_id, &phase, &active_tag)?;
+    }
     log("Sent Battery Chemistry UI injection commands to SharedJSContext");
 
     loop {
-        for (status, message) in update_state.drain_statuses() {
+        while let Some((status, message)) = update_state.peek_status() {
             push_update_status(&mut ws, &mut next_id, &status, &message)?;
+            update_state.pop_status();
         }
 
         if let Ok(guard) = update_state.available.lock() {
             if let Some(upd) = guard.as_ref().cloned() {
                 drop(guard);
-                let already_sent = sent_update_tag.as_deref() == Some(upd.tag.as_str());
+                let already_acked = acked_update_tag.as_deref() == Some(upd.tag.as_str());
                 let already_notified = !upd.force_notify
                     && read_notified_version().as_deref() == Some(upd.tag.as_str());
-                if !already_sent && !already_notified {
+                let recently_tried = last_notify_attempt
+                    .as_ref()
+                    .is_some_and(|(t, at)| t == &upd.tag && at.elapsed() < Duration::from_secs(60));
+                if !already_acked && !already_notified && !recently_tried {
                     push_update_notification(&mut ws, &mut next_id, &upd)?;
                     log(&format!("Sent native update notification for {}", upd.tag));
-                    sent_update_tag = Some(upd.tag);
-                } else if !already_sent {
-                    sent_update_tag = Some(upd.tag);
+                    last_notify_attempt = Some((upd.tag, Instant::now()));
                 }
             }
         }
@@ -1822,6 +1852,7 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
                 } else if name == Some(BINDING_NOTIF_DISPATCHED) {
                     if let Some(dispatched_tag) = payload {
                         if is_valid_release_tag(dispatched_tag) {
+                            acked_update_tag = Some(dispatched_tag.to_string());
                             let is_force = update_state
                                 .available
                                 .lock()
@@ -1965,7 +1996,8 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
             last_chem = chem;
             last_mtime = config_mtime();
             last_config_poll = Instant::now();
-            sent_update_tag = None;
+            acked_update_tag = None;
+            last_notify_attempt = None;
             let reload_script = json_escape_str(&build_inject_script());
             cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
             cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
@@ -2334,6 +2366,15 @@ mod tests {
             parse_ws_url("ws://[::1]/devtools/page/3"),
             Some(("::1".to_string(), 80, "/devtools/page/3".to_string()))
         );
+        assert_eq!(parse_ws_url("ws://127.0.0.1:8080/bad\r\npath"), None);
+        assert_eq!(parse_ws_url("ws://127.0.0.1:8080/bad path"), None);
+
+        let sums = "# comment mentioning install.sh\n\
+            0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  install.sh\n\
+            fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *uninstall.sh\n";
+        assert!(find_sha256sum_line(sums, "install.sh").unwrap().starts_with("01234567"));
+        assert!(find_sha256sum_line(sums, "uninstall.sh").unwrap().starts_with("fedcba98"));
+        assert_eq!(find_sha256sum_line("# comment install.sh\n", "install.sh"), None);
 
         let st = SharedUpdateState::new();
         st.set_active_phase("updating", "v0.2.2");
@@ -2349,12 +2390,15 @@ mod tests {
         st.push_status("error", "boom");
         assert_eq!(st.current_phase(), None);
         assert_eq!(
-            st.drain_statuses(),
-            vec![
-                ("installing".to_string(), "v0.2.2".to_string()),
-                ("error".to_string(), "boom".to_string()),
-            ]
+            st.peek_status(),
+            Some(("installing".to_string(), "v0.2.2".to_string()))
         );
-        assert!(st.drain_statuses().is_empty());
+        st.pop_status();
+        assert_eq!(
+            st.peek_status(),
+            Some(("error".to_string(), "boom".to_string()))
+        );
+        st.pop_status();
+        assert_eq!(st.peek_status(), None);
     }
 }

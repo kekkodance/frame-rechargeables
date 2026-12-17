@@ -115,8 +115,24 @@ if [ "$ARCH" != "aarch64" ] && [ "${FRAME_RECHARGEABLES_ALLOW_NON_AARCH64:-0}" !
 fi
 
 TMP_DIR="$(mktemp -d)"
+BACKUP_DROPIN=""
+BACKUP_DROPIN_DST=""
+STEAMVR_DROPIN_TMP=""
+UI_SERVICE_TMP=""
 cleanup() {
-    rm -rf "$TMP_DIR"
+    if [ -n "$BACKUP_DROPIN" ] && [ -f "$BACKUP_DROPIN" ] && [ -n "$BACKUP_DROPIN_DST" ]; then
+        mv -f "$BACKUP_DROPIN" "$BACKUP_DROPIN_DST" 2>/dev/null || true
+        systemctl_user daemon-reload 2>/dev/null || true
+    fi
+    if [ -n "$STEAMVR_DROPIN_TMP" ]; then
+        rm -f "$STEAMVR_DROPIN_TMP"
+    fi
+    if [ -n "$UI_SERVICE_TMP" ]; then
+        rm -f "$UI_SERVICE_TMP"
+    fi
+    if [ -n "${TMP_DIR:-}" ]; then
+        rm -rf "$TMP_DIR"
+    fi
 }
 trap cleanup EXIT
 trap 'cleanup; exit 129' HUP
@@ -305,7 +321,6 @@ atomic_install "${TMP_DIR}/frame-rechargeables-ui" "${INSTALL_DIR}/frame-recharg
 if [ -s "${TMP_DIR}/uninstall.sh" ]; then
     atomic_install "${TMP_DIR}/uninstall.sh" "${INSTALL_DIR}/uninstall.sh"
 fi
-cleanup
 
 # 4. Initialize default chemistry if not already configured
 if [ ! -f "${CONFIG_DIR}/chemistry" ]; then
@@ -316,6 +331,15 @@ fi
 OUR_SO="${INSTALL_DIR}/libframe_rechargeables.so"
 STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/zz-frame-rechargeables.conf"
 LEGACY_STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
+if [ -f "$STEAMVR_DROPIN" ]; then
+    cp -f "$STEAMVR_DROPIN" "${TMP_DIR}/prev-dropin.conf"
+    BACKUP_DROPIN="${TMP_DIR}/prev-dropin.conf"
+    BACKUP_DROPIN_DST="$STEAMVR_DROPIN"
+elif [ -f "$LEGACY_STEAMVR_DROPIN" ]; then
+    cp -f "$LEGACY_STEAMVR_DROPIN" "${TMP_DIR}/prev-dropin.conf"
+    BACKUP_DROPIN="${TMP_DIR}/prev-dropin.conf"
+    BACKUP_DROPIN_DST="$LEGACY_STEAMVR_DROPIN"
+fi
 if [ -f "$STEAMVR_DROPIN" ] || [ -f "$LEGACY_STEAMVR_DROPIN" ]; then
     rm -f "$STEAMVR_DROPIN" "$LEGACY_STEAMVR_DROPIN"
     systemctl_user daemon-reload 2>/dev/null || true
@@ -323,41 +347,67 @@ fi
 EXISTING_PRELOAD=""
 RAW_ENV="$(systemctl_user show -p Environment --value steamvr.service 2>/dev/null || true)"
 if [ -n "$RAW_ENV" ]; then
-    PRELOAD_VAL="$(printf '%s\n' "$RAW_ENV" | sed -n \
-        -e 's/.*"\(LD_PRELOAD=[^"]*\)".*/\1/p' \
-        -e 't' \
-        -e 's/^\(.*[[:space:]]\)\{0,1\}\(LD_PRELOAD=[^[:space:]"]*\).*/\2/p' \
-        | head -n 1)"
-    PRELOAD_VAL="${PRELOAD_VAL#LD_PRELOAD=}"
+    PRELOAD_VAL="$(printf '%s\n' "$RAW_ENV" | awk '
+        {
+            s = $0; n = length(s); i = 1; res = ""
+            while (i <= n) {
+                while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
+                if (i > n) break
+                tok = ""; inq = 0
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    if (inq) {
+                        if (c == "\\" && i < n) { i++; tok = tok substr(s, i, 1) }
+                        else if (c == "\"") { inq = 0 }
+                        else { tok = tok c }
+                    } else {
+                        if (c ~ /[ \t]/) break
+                        else if (c == "\"") { inq = 1 }
+                        else { tok = tok c }
+                    }
+                    i++
+                }
+                if (substr(tok, 1, 11) == "LD_PRELOAD=") res = substr(tok, 12)
+            }
+            if (res != "") print res
+        }
+    ')"
     if [ -n "$PRELOAD_VAL" ]; then
-        set -f
-        OLD_IFS="$IFS"
-        IFS=': '
-        for item in $PRELOAD_VAL; do
-            case "$item" in
-                *'$'*) ;;
-                /*) [ -f "$item" ] || continue ;;
-            esac
-            if [ -n "$item" ] && [ "$item" != "$OUR_SO" ]; then
-                EXISTING_PRELOAD="${EXISTING_PRELOAD:+${EXISTING_PRELOAD}:}${item}"
-            fi
-        done
-        IFS="$OLD_IFS"
-        set +f
+        EXISTING_PRELOAD="$(
+            set -f
+            IFS=': '
+            out=""
+            for item in $PRELOAD_VAL; do
+                case "$item" in
+                    *'$'*) ;;
+                    /*) [ -f "$item" ] || continue ;;
+                esac
+                if [ -n "$item" ] && [ "$item" != "$OUR_SO" ]; then
+                    out="${out:+${out}:}${item}"
+                fi
+            done
+            printf '%s' "$out"
+        )"
     fi
 fi
-NEW_LD_PRELOAD="${OUR_SO}${EXISTING_PRELOAD:+:${EXISTING_PRELOAD}}"
+NEW_LD_PRELOAD="${EXISTING_PRELOAD:+${EXISTING_PRELOAD}:}${OUR_SO}"
 ESCAPED_LD_PRELOAD="$(printf '%s' "$NEW_LD_PRELOAD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g')"
 
-cat > "${STEAMVR_DROPIN}.tmp.$$" <<EOF
+STEAMVR_DROPIN_TMP="${STEAMVR_DROPIN}.tmp.$$"
+cat > "$STEAMVR_DROPIN_TMP" <<EOF
 [Service]
 Environment="LD_PRELOAD=${ESCAPED_LD_PRELOAD}"
 EOF
-mv -f "${STEAMVR_DROPIN}.tmp.$$" "$STEAMVR_DROPIN"
+mv -f "$STEAMVR_DROPIN_TMP" "$STEAMVR_DROPIN"
+STEAMVR_DROPIN_TMP=""
+BACKUP_DROPIN=""
+BACKUP_DROPIN_DST=""
 
 # 6. Install standalone Rust UI injector user service
 UI_SERVICE_FILE="${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service"
-cat > "${UI_SERVICE_FILE}.tmp.$$" <<EOF
+UI_SERVICE_TMP="${UI_SERVICE_FILE}.tmp.$$"
+ESCAPED_EXEC_BIN="$(printf '%s' "${INSTALL_DIR}/frame-rechargeables-ui" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' -e 's/\$/\$\$/g')"
+cat > "$UI_SERVICE_TMP" <<EOF
 [Unit]
 Description=Steam Frame Ni-MH Battery Chemistry System Settings UI
 PartOf=graphical-session.target
@@ -365,19 +415,21 @@ After=steam.service
 
 [Service]
 Type=simple
-ExecStart="${INSTALL_DIR}/frame-rechargeables-ui"
+ExecStart="${ESCAPED_EXEC_BIN}"
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=graphical-session.target
 EOF
-mv -f "${UI_SERVICE_FILE}.tmp.$$" "$UI_SERVICE_FILE"
+mv -f "$UI_SERVICE_TMP" "$UI_SERVICE_FILE"
+UI_SERVICE_TMP=""
 
 # 7. Reload systemd and enable/restart services
 systemctl_user daemon-reload
 systemctl_user enable frame-rechargeables-ui.service
 systemctl_user restart frame-rechargeables-ui.service
+cleanup
 
 printf '\n'
 ok "Installed frame-rechargeables ${VERSION} successfully!"

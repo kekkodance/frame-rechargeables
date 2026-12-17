@@ -81,7 +81,8 @@ systemctl_user() {
 
 log "Stopping and disabling frame-rechargeables-ui.service..."
 systemctl_user disable --now frame-rechargeables-ui.service 2>/dev/null || true
-pkill -f "${INSTALL_DIR}/frame-rechargeables-ui" 2>/dev/null || true
+ESCAPED_INSTALL_DIR="$(printf '%s' "$INSTALL_DIR" | sed -e 's/[][\.^$*+?(){}|]/\\&/g')"
+pkill -u "$(id -u)" -f "^${ESCAPED_INSTALL_DIR}/frame-rechargeables-ui([[:space:]]|\$)" 2>/dev/null || true
 
 log "Removing systemd units and drop-ins..."
 rm -f "$UI_SERVICE" "${SYSTEMD_USER_DIR}/graphical-session.target.wants/frame-rechargeables-ui.service" "$STEAMVR_DROPIN" "$LEGACY_STEAMVR_DROPIN"

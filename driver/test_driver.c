@@ -11,6 +11,7 @@ static IVRPropertiesObj *g_driver_cached_props = NULL;
 
 static const char *g_mock_read_ctrl_type = NULL;
 static bool g_mock_read_fail_untouched = false;
+static bool g_mock_bump_chem_gen_on_write = false;
 
 static ETrackedPropertyError mock_ReadPropertyBatch(void *self, PropertyContainerHandle_t ulContainer,
                                                     PropertyRead_t *pBatch, uint32_t unCount) {
@@ -42,6 +43,10 @@ static ETrackedPropertyError mock_WritePropertyBatch(void *self, PropertyContain
             pBatch[i].pvBuffer) {
             g_mock_last_written = *(const float *)pBatch[i].pvBuffer;
         }
+    }
+    if (g_mock_bump_chem_gen_on_write) {
+        g_mock_bump_chem_gen_on_write = false;
+        __atomic_add_fetch(&g_chem_gen, 1, __ATOMIC_RELEASE);
     }
     return 0;
 }
@@ -154,6 +159,7 @@ static void test_nimh_curve(void) {
 }
 
 static void test_helpers(void) {
+    assert(RTLD_NEXT == (void *)-1);
     assert(path_basename_eq("/opt/steamvr/drivers/cv/bin/linuxarm64/driver_cv.so", "driver_cv.so"));
     assert(path_basename_eq("driver_cv.so", "driver_cv.so"));
     assert(!path_basename_eq("/tmp/other_driver_cv.so", "driver_cv.so"));
@@ -300,9 +306,13 @@ static void test_openvr_lifecycle(void) {
     assert(fabsf(g_mock_last_written - 0.375f) < 1e-6f);
     g_mock_read_ctrl_type = NULL;
 
-    /* Restore container 101 as Frame controller for eviction test */
+    /* Restore container 101 as Frame controller and verify mid-write chemistry race schedules replay */
+    __atomic_store_n(&g_replay_needed, false, __ATOMIC_RELEASE);
+    g_mock_bump_chem_gen_on_write = true;
     assert(g_driver_cached_props->vtable->WritePropertyBatch(g_driver_cached_props, 101, batch, 2) == 0);
     assert(fabsf(g_mock_last_written - 0.50f) < 1e-6f);
+    assert(__atomic_load_n(&g_replay_needed, __ATOMIC_ACQUIRE) == true);
+    __atomic_store_n(&g_replay_needed, false, __ATOMIC_RELEASE);
 
     /* Fill container table past MAX_CONTAINERS and verify DEV_FRAME_CTRL entries survive */
     pthread_mutex_lock(&g_lock);
