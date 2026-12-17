@@ -69,7 +69,7 @@ test:
 		LD_PRELOAD="$$tmp_dir/libhook_a.so:$$tmp_dir/libhook_b.so:$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/chain_test" && \
 		printf 'int local_dep_fn(void){return 42;}\nint wrap_fn(void){return 42;}\n' > "$$tmp_dir/local_dep.c" && \
 		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/liblocal_dep.so" "$$tmp_dir/local_dep.c" && \
-		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nint call_dep_next(void){int (*fn)(void)=(int (*)(void))dlsym(RTLD_NEXT,"local_dep_fn");return fn?fn():-1;}\nint wrap_fn(void){int (*fn)(void)=(int (*)(void))dlsym(RTLD_NEXT,"wrap_fn");return fn?fn()+1:-1;}\nint check_missing_err(void){(void)dlerror();void *p=dlsym(RTLD_NEXT,"definitely_missing_sym_xyz");const char *e=dlerror();return p==NULL && e!=NULL;}\n' > "$$tmp_dir/local_caller.c" && \
+		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <stddef.h>\nint call_dep_next(void){int (*fn)(void)=(int (*)(void))dlsym(RTLD_NEXT,"local_dep_fn");return fn?fn():-1;}\nint wrap_fn(void){int (*fn)(void)=(int (*)(void))dlsym(RTLD_NEXT,"wrap_fn");return fn?fn()+1:-1;}\nint check_missing_err(void){(void)dlerror();void *p=dlsym(RTLD_NEXT,"definitely_missing_sym_xyz");const char *e=dlerror();return p==NULL && e!=NULL;}\n' > "$$tmp_dir/local_caller.c" && \
 		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/liblocal_caller.so" "$$tmp_dir/local_caller.c" -L"$$tmp_dir" -Wl,--no-as-needed -llocal_dep -Wl,--as-needed -Wl,-rpath,"$$tmp_dir" -ldl && \
 		printf '#define _GNU_SOURCE\n#include <dlfcn.h>\nint g_chain_fn(void){int (*next)(void)=(int (*)(void))dlsym(RTLD_NEXT,"g_chain_fn");return next?next()+10:10;}\n' > "$$tmp_dir/g1.c" && \
 		$(CC) -O1 -fPIC -shared -o "$$tmp_dir/libg1.so" "$$tmp_dir/g1.c" -ldl && \
