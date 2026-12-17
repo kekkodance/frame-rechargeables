@@ -1059,10 +1059,6 @@ fn cdp_send(ws: &mut WebSocket, next_id: &mut u64, method: &str, params_json: Op
     ws.send_text(&msg)
 }
 
-fn config_mtime() -> Option<SystemTime> {
-    fs::metadata(config_file()).and_then(|m| m.modified()).ok()
-}
-
 fn push_chemistry_to_host(ws: &mut WebSocket, next_id: &mut u64, chem: &str) -> io::Result<()> {
     let expr = format!(
         "window.__frameRechargeablesUpdateFromHost && window.__frameRechargeablesUpdateFromHost({});",
@@ -1210,9 +1206,12 @@ impl SharedUpdateState {
         }
     }
 
-    fn set_active_phase(&self, status: &str, message: &str) {
+    fn begin_update(&self, tag: &str) {
+        if let Ok(mut queue) = self.pending_status.lock() {
+            queue.clear();
+        }
         if let Ok(mut phase) = self.active_phase.lock() {
-            *phase = Some((status.to_string(), message.to_string()));
+            *phase = Some(("updating".to_string(), tag.to_string()));
         }
     }
 
@@ -1725,7 +1724,6 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
     let mut next_id = 1u64;
 
     let mut last_chem = read_chemistry();
-    let mut last_mtime = config_mtime();
     let mut last_config_poll = Instant::now();
     let mut acked_update_tag: Option<String> = None;
     let mut last_notify_attempt: Option<(String, Instant)> = None;
@@ -1797,15 +1795,11 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
         let maybe_raw = ws.recv_text_or_tick()?;
         if last_config_poll.elapsed() >= WS_POLL_IDLE_INTERVAL {
             last_config_poll = Instant::now();
-            let mtime = config_mtime();
-            if mtime != last_mtime {
-                last_mtime = mtime;
-                let chem = read_chemistry();
-                if chem != last_chem {
-                    last_chem = chem;
-                    log(&format!("Detected external config change: chemistry={}", chem));
-                    push_chemistry_to_host(&mut ws, &mut next_id, chem)?;
-                }
+            let chem = read_chemistry();
+            if chem != last_chem {
+                last_chem = chem;
+                log(&format!("Detected external config change: chemistry={}", chem));
+                push_chemistry_to_host(&mut ws, &mut next_id, chem)?;
             }
         }
         let Some(raw) = maybe_raw else {
@@ -1843,10 +1837,12 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
                         match write_chemistry(val) {
                             Ok(Some(saved)) => {
                                 last_chem = saved;
-                                last_mtime = config_mtime();
                             }
                             Ok(None) => {}
-                            Err(e) => log(&format!("Error saving chemistry: {}", e)),
+                            Err(e) => {
+                                log(&format!("Error saving chemistry: {}", e));
+                                push_chemistry_to_host(&mut ws, &mut next_id, last_chem)?;
+                            }
                         }
                     }
                 } else if name == Some(BINDING_NOTIF_DISPATCHED) {
@@ -1891,7 +1887,7 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
                         {
                             let tag_owned = requested_tag.to_string();
                             let state_clone = Arc::clone(update_state);
-                            state_clone.set_active_phase("updating", &tag_owned);
+                            state_clone.begin_update(&tag_owned);
                             log(&format!("Starting verified update to {}", tag_owned));
                             thread::spawn(move || {
                                 // Confirm requested tag matches our cached update, or refresh on demand
@@ -1994,7 +1990,6 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
         } else if method == "Page.loadEventFired" {
             let chem = read_chemistry();
             last_chem = chem;
-            last_mtime = config_mtime();
             last_config_poll = Instant::now();
             acked_update_tag = None;
             last_notify_attempt = None;
@@ -2011,7 +2006,6 @@ fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Resul
         } else if method == "Runtime.executionContextCreated" {
             let chem = read_chemistry();
             last_chem = chem;
-            last_mtime = config_mtime();
             last_config_poll = Instant::now();
             cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
             cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
@@ -2377,7 +2371,9 @@ mod tests {
         assert_eq!(find_sha256sum_line("# comment install.sh\n", "install.sh"), None);
 
         let st = SharedUpdateState::new();
-        st.set_active_phase("updating", "v0.2.2");
+        st.push_status("error", "stale");
+        st.begin_update("v0.2.2");
+        assert_eq!(st.peek_status(), None);
         assert_eq!(
             st.current_phase(),
             Some(("updating".to_string(), "v0.2.2".to_string()))

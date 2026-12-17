@@ -159,6 +159,7 @@ static void test_nimh_curve(void) {
 }
 
 static void test_helpers(void) {
+    assert(RTLD_DEFAULT == NULL);
     assert(RTLD_NEXT == (void *)-1);
     assert(path_basename_eq("/opt/steamvr/drivers/cv/bin/linuxarm64/driver_cv.so", "driver_cv.so"));
     assert(path_basename_eq("driver_cv.so", "driver_cv.so"));

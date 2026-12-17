@@ -109,6 +109,18 @@ systemctl_user() {
     fi
 }
 
+busctl_user() {
+    USER_RUNTIME_DIR="/run/user/$(id -u)"
+    USER_BUS_ADDR="unix:path=${USER_RUNTIME_DIR}/bus"
+    if [ -S "${USER_RUNTIME_DIR}/bus" ] && { [ "${XDG_RUNTIME_DIR:-}" != "$USER_RUNTIME_DIR" ] || [ "${DBUS_SESSION_BUS_ADDRESS:-}" != "$USER_BUS_ADDR" ]; }; then
+        XDG_RUNTIME_DIR="$USER_RUNTIME_DIR" \
+        DBUS_SESSION_BUS_ADDRESS="$USER_BUS_ADDR" \
+            busctl --user "$@"
+    else
+        busctl --user "$@"
+    fi
+}
+
 ARCH="$(uname -m)"
 if [ "$ARCH" != "aarch64" ] && [ "${FRAME_RECHARGEABLES_ALLOW_NON_AARCH64:-0}" != "1" ]; then
     die "Steam Frame is aarch64, detected '${ARCH}'. Set FRAME_RECHARGEABLES_ALLOW_NON_AARCH64=1 to override."
@@ -233,13 +245,21 @@ elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/libframe_rechargeables.so" ]; t
     cp -f "${SCRIPT_DIR}/libframe_rechargeables.so" "${TMP_DIR}/libframe_rechargeables.so"
 elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/driver/frame_rechargeables.c" ] && command -v gcc >/dev/null 2>&1; then
     log "Compiling libframe_rechargeables.so locally with gcc..."
-    CPU_FLAG="-march=armv8.2-a"
-    if gcc -mcpu=cortex-a720+nosve -x c -c /dev/null -o /dev/null 2>/dev/null; then
-        CPU_FLAG="-mcpu=cortex-a720+nosve"
+    CPU_FLAG=""
+    if [ "$ARCH" = "aarch64" ]; then
+        CPU_FLAG="-march=armv8.2-a"
+        if gcc -mcpu=cortex-a720+nosve -x c -c /dev/null -o /dev/null 2>/dev/null; then
+            CPU_FLAG="-mcpu=cortex-a720+nosve"
+        fi
     fi
-    gcc -Os -flto "$CPU_FLAG" -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
+    VER_SCRIPT=""
+    if [ -f "${SCRIPT_DIR}/driver/dlsym.map" ]; then
+        VER_SCRIPT="${SCRIPT_DIR}/driver/dlsym.map"
+    fi
+    gcc -Os -flto ${CPU_FLAG:+"$CPU_FLAG"} -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
         -ffunction-sections -fdata-sections \
-        -shared -Wl,--as-needed -Wl,--gc-sections -Wl,-O1 -Wl,-z,max-page-size=4096 -Wl,--strip-all \
+        -shared ${VER_SCRIPT:+"-Wl,--version-script=${VER_SCRIPT}"} \
+        -Wl,--as-needed -Wl,--gc-sections -Wl,-O1 -Wl,-z,max-page-size=4096 -Wl,--strip-all \
         -o "${TMP_DIR}/libframe_rechargeables.so" \
         "${SCRIPT_DIR}/driver/frame_rechargeables.c" \
         -lpthread -ldl -lm
@@ -345,50 +365,65 @@ if [ -f "$STEAMVR_DROPIN" ] || [ -f "$LEGACY_STEAMVR_DROPIN" ]; then
     systemctl_user daemon-reload 2>/dev/null || true
 fi
 EXISTING_PRELOAD=""
-RAW_ENV="$(systemctl_user show -p Environment --value steamvr.service 2>/dev/null || true)"
-if [ -n "$RAW_ENV" ]; then
-    PRELOAD_VAL="$(printf '%s\n' "$RAW_ENV" | awk '
-        {
-            s = $0; n = length(s); i = 1; res = ""
-            while (i <= n) {
-                while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
-                if (i > n) break
-                tok = ""; inq = 0
+PRELOAD_VAL=""
+BUS_JSON=""
+if command -v busctl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    systemctl_user show -p Id steamvr.service >/dev/null 2>&1 || true
+    BUS_JSON="$(busctl_user --json=short get-property \
+        org.freedesktop.systemd1 \
+        /org/freedesktop/systemd1/unit/steamvr_2eservice \
+        org.freedesktop.systemd1.Service Environment 2>/dev/null || true)"
+fi
+if [ -n "$BUS_JSON" ]; then
+    PRELOAD_VAL="$(printf '%s\n' "$BUS_JSON" \
+        | jq -r '(.data // [])[] | select(startswith("LD_PRELOAD=")) | .[11:]' 2>/dev/null \
+        | tail -n 1 || true)"
+else
+    RAW_ENV="$(systemctl_user show -p Environment --value steamvr.service 2>/dev/null || true)"
+    if [ -n "$RAW_ENV" ]; then
+        PRELOAD_VAL="$(printf '%s\n' "$RAW_ENV" | awk '
+            {
+                s = $0; n = length(s); i = 1; res = ""
                 while (i <= n) {
-                    c = substr(s, i, 1)
-                    if (inq) {
-                        if (c == "\\" && i < n) { i++; tok = tok substr(s, i, 1) }
-                        else if (c == "\"") { inq = 0 }
-                        else { tok = tok c }
-                    } else {
-                        if (c ~ /[ \t]/) break
-                        else if (c == "\"") { inq = 1 }
-                        else { tok = tok c }
+                    while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
+                    if (i > n) break
+                    tok = ""; inq = 0
+                    while (i <= n) {
+                        c = substr(s, i, 1)
+                        if (inq) {
+                            if (c == "\\" && i < n) { i++; tok = tok substr(s, i, 1) }
+                            else if (c == "\"") { inq = 0 }
+                            else { tok = tok c }
+                        } else {
+                            if (c ~ /[ \t]/) break
+                            else if (c == "\"") { inq = 1 }
+                            else { tok = tok c }
+                        }
+                        i++
                     }
-                    i++
+                    if (substr(tok, 1, 11) == "LD_PRELOAD=") res = substr(tok, 12)
                 }
-                if (substr(tok, 1, 11) == "LD_PRELOAD=") res = substr(tok, 12)
+                if (res != "") print res
             }
-            if (res != "") print res
-        }
-    ')"
-    if [ -n "$PRELOAD_VAL" ]; then
-        EXISTING_PRELOAD="$(
-            set -f
-            IFS=': '
-            out=""
-            for item in $PRELOAD_VAL; do
-                case "$item" in
-                    *'$'*) ;;
-                    /*) [ -f "$item" ] || continue ;;
-                esac
-                if [ -n "$item" ] && [ "$item" != "$OUR_SO" ]; then
-                    out="${out:+${out}:}${item}"
-                fi
-            done
-            printf '%s' "$out"
-        )"
+        ')"
     fi
+fi
+if [ -n "$PRELOAD_VAL" ]; then
+    EXISTING_PRELOAD="$(
+        set -f
+        IFS=': '
+        out=""
+        for item in $PRELOAD_VAL; do
+            case "$item" in
+                *'$'*) ;;
+                /*) [ -f "$item" ] || continue ;;
+            esac
+            if [ -n "$item" ] && [ "$item" != "$OUR_SO" ]; then
+                out="${out:+${out}:}${item}"
+            fi
+        done
+        printf '%s' "$out"
+    )"
 fi
 NEW_LD_PRELOAD="${EXISTING_PRELOAD:+${EXISTING_PRELOAD}:}${OUR_SO}"
 ESCAPED_LD_PRELOAD="$(printf '%s' "$NEW_LD_PRELOAD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g')"

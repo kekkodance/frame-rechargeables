@@ -886,15 +886,20 @@
     );
   }
 
-  function removeOurUpdateFromTray() {
+  function removeOurUpdateFromTray(predicate) {
     try {
       const store = window.NotificationStore;
       if (store && Array.isArray(store.m_rgNotificationTray) && typeof store.RemoveGroupFromTray === "function") {
         const stale = store.m_rgNotificationTray.filter(function (g) {
-          return g && g.notifications && g.notifications[0] && g.notifications[0].__frameRechargeablesUpdate;
+          const upd = g && g.notifications && g.notifications[0] && g.notifications[0].__frameRechargeablesUpdate;
+          return upd && (!predicate || predicate(upd));
         });
         for (const g of stale) {
+          const upd = g.notifications[0].__frameRechargeablesUpdate;
           store.RemoveGroupFromTray(g);
+          if (upd && activeUpdateNotifTag === upd.latestTag) {
+            activeUpdateNotifTag = null;
+          }
         }
       }
     } catch (_) {}
@@ -1266,6 +1271,11 @@
     }
 
     if (activeUpdateNotifTag === info.latestTag) {
+      try {
+        if (typeof window.__frameRechargeablesNotifDispatched === "function") {
+          window.__frameRechargeablesNotifDispatched(info.latestTag);
+        }
+      } catch (_) {}
       return;
     }
 
@@ -1329,6 +1339,14 @@
   };
 
   window.__frameRechargeablesOnUpdateStatus = function (status, message) {
+    if (status === "complete" && typeof message === "string" && message) {
+      removeOurUpdateFromTray(function (upd) {
+        return upd.latestTag === message || (upd.currentVersion && "v" + upd.currentVersion !== message);
+      });
+      if (activeUpdateNotifTag === message) {
+        activeUpdateNotifTag = null;
+      }
+    }
     for (const fn of window.__frameRechargeablesUpdateStatusListeners) {
       try {
         fn(status, message);

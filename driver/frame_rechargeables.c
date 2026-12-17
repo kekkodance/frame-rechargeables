@@ -788,11 +788,20 @@ __attribute__((visibility("hidden"), used, noinline))
 void *(*get_real_dlsym(void))(void *, const char *) {
     void *(*fn)(void *, const char *) = __atomic_load_n(&g_real_dlsym, __ATOMIC_ACQUIRE);
     if (!fn) {
+        bool missed = false;
         fn = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
-        if (!fn) fn = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");
-        if (!fn) fn = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+        if (!fn) {
+            missed = true;
+            fn = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");
+        }
+        if (!fn) {
+            missed = true;
+            fn = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+        }
         if (fn) {
-            (void)dlerror();
+            if (missed) {
+                (void)dlerror();
+            }
             __atomic_store_n(&g_real_dlsym, fn, __ATOMIC_RELEASE);
         }
     }
@@ -896,30 +905,39 @@ static void frame_rechargeables_init(void) {
 }
 
 /*
- * Tail-call trampoline for dlsym(RTLD_NEXT, symbol).
+ * Tail-call trampoline for dlsym(RTLD_DEFAULT / RTLD_NEXT, symbol).
  * By preserving the original return address register (x30 on aarch64, [rsp] on
- * x86_64) and branching directly to glibc's real dlsym, glibc resolves RTLD_NEXT
- * in the caller's exact link-map scope (RTLD_LOCAL, RTLD_GLOBAL, DT_NEEDED,
- * multi-hop LD_PRELOAD, dlmopen, IFUNCs, and dlerror()) natively.
+ * x86_64) and branching directly to glibc's real dlsym, glibc resolves both
+ * RTLD_DEFAULT (NULL) and RTLD_NEXT (-1) in the caller's exact link-map scope
+ * (RTLD_LOCAL, RTLD_GLOBAL, DT_NEEDED, multi-hop LD_PRELOAD, dlmopen, IFUNCs,
+ * and dlerror()) natively. Exported under both legacy (GLIBC_2.17 / GLIBC_2.2.5)
+ * and current (GLIBC_2.34) symbol versions so vrserver and upstream dlvsym
+ * interposers both resolve cleanly.
  */
 #if defined(__aarch64__)
 __asm__(
     ".pushsection .text.dlsym,\"ax\",@progbits\n"
     ".align 2\n"
-    ".globl dlsym\n"
-    ".type dlsym, %function\n"
-    "dlsym:\n"
+    ".globl dlsym_v217\n"
+    ".globl dlsym_v234\n"
+    ".type dlsym_trampoline, %function\n"
+    ".type dlsym_v217, %function\n"
+    ".type dlsym_v234, %function\n"
+    "dlsym_trampoline:\n"
+    "dlsym_v217:\n"
+    "dlsym_v234:\n"
     "    hint #34\n"
-    "    cmn x0, #1\n"
-    "    b.eq .Ldlsym_rtld_next\n"
-    "    b dlsym_non_next\n"
-    ".Ldlsym_rtld_next:\n"
+    "    cbz  x0, .Ldlsym_passthrough\n"
+    "    cmn  x0, #1\n"
+    "    b.eq .Ldlsym_passthrough\n"
+    "    b    dlsym_non_next\n"
+    ".Ldlsym_passthrough:\n"
     "    adrp x16, g_real_dlsym\n"
     "    add  x16, x16, :lo12:g_real_dlsym\n"
     "    ldar x16, [x16]\n"
-    "    cbz  x16, .Ldlsym_rtld_next_cold\n"
+    "    cbz  x16, .Ldlsym_passthrough_cold\n"
     "    br   x16\n"
-    ".Ldlsym_rtld_next_cold:\n"
+    ".Ldlsym_passthrough_cold:\n"
     "    stp  x29, x30, [sp, #-32]!\n"
     "    mov  x29, sp\n"
     "    stp  x0, x1, [sp, #16]\n"
@@ -927,31 +945,42 @@ __asm__(
     "    mov  x16, x0\n"
     "    ldp  x0, x1, [sp, #16]\n"
     "    ldp  x29, x30, [sp], #32\n"
-    "    cbz  x16, .Ldlsym_rtld_next_null\n"
+    "    cbz  x16, .Ldlsym_passthrough_null\n"
     "    br   x16\n"
-    ".Ldlsym_rtld_next_null:\n"
+    ".Ldlsym_passthrough_null:\n"
     "    mov  x0, #0\n"
     "    ret\n"
-    ".size dlsym, .-dlsym\n"
+    ".size dlsym_trampoline, .-dlsym_trampoline\n"
+    ".size dlsym_v217, .-dlsym_v217\n"
+    ".size dlsym_v234, .-dlsym_v234\n"
+    ".symver dlsym_v217, dlsym@GLIBC_2.17\n"
+    ".symver dlsym_v234, dlsym@@GLIBC_2.34\n"
     ".popsection\n"
 );
 #elif defined(__x86_64__)
 __asm__(
     ".pushsection .text.dlsym,\"ax\",@progbits\n"
     ".align 16\n"
-    ".globl dlsym\n"
-    ".type dlsym, @function\n"
-    "dlsym:\n"
+    ".globl dlsym_v225\n"
+    ".globl dlsym_v234\n"
+    ".type dlsym_trampoline, @function\n"
+    ".type dlsym_v225, @function\n"
+    ".type dlsym_v234, @function\n"
+    "dlsym_trampoline:\n"
+    "dlsym_v225:\n"
+    "dlsym_v234:\n"
     "    endbr64\n"
+    "    testq %rdi, %rdi\n"
+    "    jz   .Ldlsym_passthrough\n"
     "    cmpq $-1, %rdi\n"
-    "    je .Ldlsym_rtld_next\n"
-    "    jmp dlsym_non_next\n"
-    ".Ldlsym_rtld_next:\n"
+    "    je   .Ldlsym_passthrough\n"
+    "    jmp  dlsym_non_next\n"
+    ".Ldlsym_passthrough:\n"
     "    movq g_real_dlsym(%rip), %rax\n"
     "    testq %rax, %rax\n"
-    "    jz .Ldlsym_rtld_next_cold\n"
-    "    jmp *%rax\n"
-    ".Ldlsym_rtld_next_cold:\n"
+    "    jz   .Ldlsym_passthrough_cold\n"
+    "    jmp  *%rax\n"
+    ".Ldlsym_passthrough_cold:\n"
     "    pushq %rdi\n"
     "    pushq %rsi\n"
     "    subq $8, %rsp\n"
@@ -960,12 +989,16 @@ __asm__(
     "    popq %rsi\n"
     "    popq %rdi\n"
     "    testq %rax, %rax\n"
-    "    jz .Ldlsym_rtld_next_null\n"
-    "    jmp *%rax\n"
-    ".Ldlsym_rtld_next_null:\n"
+    "    jz   .Ldlsym_passthrough_null\n"
+    "    jmp  *%rax\n"
+    ".Ldlsym_passthrough_null:\n"
     "    xorl %eax, %eax\n"
     "    ret\n"
-    ".size dlsym, .-dlsym\n"
+    ".size dlsym_trampoline, .-dlsym_trampoline\n"
+    ".size dlsym_v225, .-dlsym_v225\n"
+    ".size dlsym_v234, .-dlsym_v234\n"
+    ".symver dlsym_v225, dlsym@GLIBC_2.2.5\n"
+    ".symver dlsym_v234, dlsym@@GLIBC_2.34\n"
     ".popsection\n"
 );
 #else

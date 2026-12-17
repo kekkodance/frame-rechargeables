@@ -1,0 +1,16 @@
+GLIBC_2.2.5 {
+    global:
+        dlsym;
+    local:
+        *;
+};
+
+GLIBC_2.17 {
+    global:
+        dlsym;
+};
+
+GLIBC_2.34 {
+    global:
+        dlsym;
+};
