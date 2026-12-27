@@ -39,7 +39,7 @@ enum {
     Prop_ModelNumber_String            = 1001,
     Prop_RenderModelName_String        = 1003,
     Prop_DeviceBatteryPercentage_Float = 1012,
-    Prop_ControllerType_String         = 1054,
+    Prop_ControllerType_String         = 7000,
 };
 
 enum {
@@ -50,6 +50,8 @@ enum {
 
 enum {
     PropertyWrite_Set = 0,
+    PropertyWrite_Erase = 1,
+    PropertyWrite_SetError = 2,
 };
 
 /* Verified against vrserver binary: PropertyRead_t = 32B, PropertyWrite_t = 40B */
@@ -147,6 +149,8 @@ void *(*g_real_dlsym)(void *, const char *) = NULL;
 static void *(*g_real_factory)(const char *, int *) = NULL;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Keep the accepted sample and any replay in the same order as OpenVR writes. */
+static pthread_mutex_t g_write_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_replay_needed = false;
 static BatteryChemistry g_chemistry = CHEM_NIMH;
 static uint64_t g_chem_gen = 0;
@@ -374,6 +378,17 @@ static DeviceKind query_container_kind(IVRPropertiesObj *real_props, PropertyCon
     return DEV_UNKNOWN;
 }
 
+static void publish_battery(IVRPropertiesObj *props, PropertyContainerHandle_t container, float value) {
+    PropertyWrite_t write = {
+        .prop = Prop_DeviceBatteryPercentage_Float,
+        .writeType = PropertyWrite_Set,
+        .pvBuffer = &value,
+        .unBufferSize = sizeof(value),
+        .unTag = k_unFloatPropertyTag,
+    };
+    props->vtable->WritePropertyBatch(props, container, &write, 1);
+}
+
 static void replay_all_frame_controllers(void) {
     typedef struct {
         PropertyContainerHandle_t container;
@@ -384,6 +399,7 @@ static void replay_all_frame_controllers(void) {
     int pending_count = 0;
     IVRPropertiesObj *real_props = NULL;
 
+    pthread_mutex_lock(&g_write_lock);
     pthread_mutex_lock(&g_lock);
     real_props = __atomic_load_n(&g_wrapped_props.real, __ATOMIC_ACQUIRE);
     BatteryChemistry chem = g_chemistry;
@@ -400,21 +416,10 @@ static void replay_all_frame_controllers(void) {
     }
     pthread_mutex_unlock(&g_lock);
 
-    if (!real_props) {
-        return;
-    }
-
     for (int i = 0; i < pending_count; i++) {
-        float v = pending[i].value;
-        PropertyWrite_t w;
-        memset(&w, 0, sizeof(w));
-        w.prop = Prop_DeviceBatteryPercentage_Float;
-        w.writeType = PropertyWrite_Set;
-        w.pvBuffer = &v;
-        w.unBufferSize = sizeof(float);
-        w.unTag = k_unFloatPropertyTag;
-        real_props->vtable->WritePropertyBatch(real_props, pending[i].container, &w, 1);
+        publish_battery(real_props, pending[i].container, pending[i].value);
     }
+    pthread_mutex_unlock(&g_write_lock);
 }
 
 static void sync_chemistry_from_disk(void) {
@@ -511,140 +516,154 @@ static ETrackedPropertyError props_ReadPropertyBatch(void *self, PropertyContain
     return real->vtable->ReadPropertyBatch(real, ulContainer, pBatch, unCount);
 }
 
-static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContainerHandle_t ulContainer,
-                                                      PropertyWrite_t *pBatch, uint32_t unCount) {
-    IVRPropertiesObj *real = __atomic_load_n(&((WrappedProperties *)self)->real, __ATOMIC_ACQUIRE);
-    if (!real) return 1;
-    if (!pBatch || unCount == 0) {
-        return real->vtable->WritePropertyBatch(real, ulContainer, pBatch, unCount);
-    }
+static bool is_battery_sample(const PropertyWrite_t *e) {
+    return e->prop == Prop_DeviceBatteryPercentage_Float && e->writeType == PropertyWrite_Set &&
+           e->unTag == k_unFloatPropertyTag && e->unBufferSize == sizeof(float) && e->pvBuffer;
+}
 
-    bool has_battery_write = false;
-    bool saw_frame = false;
-    bool saw_other_ctrl_type = false;
+static bool is_controller_identity(ETrackedDeviceProperty prop) {
+    return prop == Prop_ControllerType_String || prop == Prop_ModelNumber_String ||
+           prop == Prop_RenderModelName_String;
+}
 
-    /* Pass 1: track controller identity from string properties */
-    for (uint32_t i = 0; i < unCount; i++) {
-        const PropertyWrite_t *e = &pBatch[i];
-        if (e->writeType == PropertyWrite_Set && e->pvBuffer) {
-            if (e->unTag == k_unStringPropertyTag &&
-                (e->prop == Prop_ControllerType_String ||
-                 e->prop == Prop_ModelNumber_String ||
-                 e->prop == Prop_RenderModelName_String)) {
-                if (string_indicates_frame_controller((const char *)e->pvBuffer, e->unBufferSize)) {
-                    saw_frame = true;
-                } else if (e->prop == Prop_ControllerType_String &&
-                           e->unBufferSize > 0 && ((const char *)e->pvBuffer)[0] != '\0') {
-                    saw_other_ctrl_type = true;
-                }
-            } else if (e->prop == Prop_DeviceBatteryPercentage_Float &&
-                       e->unTag == k_unFloatPropertyTag &&
-                       e->unBufferSize == sizeof(float)) {
-                has_battery_write = true;
-            }
+static DeviceKind batch_identity(const PropertyWrite_t *batch, uint32_t count, bool accepted_only) {
+    DeviceKind controller_type = DEV_UNKNOWN;
+    bool model_matches = false;
+    for (uint32_t i = 0; i < count; i++) {
+        const PropertyWrite_t *e = &batch[i];
+        if ((accepted_only && e->eError != 0) || !is_controller_identity(e->prop) ||
+            e->writeType != PropertyWrite_Set || e->unTag != k_unStringPropertyTag ||
+            !e->pvBuffer || e->unBufferSize == 0 || !((const char *)e->pvBuffer)[0]) {
+            continue;
+        }
+        bool matches = string_indicates_frame_controller(e->pvBuffer, e->unBufferSize);
+        if (e->prop == Prop_ControllerType_String) {
+            controller_type = matches ? DEV_FRAME_CTRL : DEV_OTHER;
+        } else if (matches) {
+            model_matches = true;
         }
     }
+    return model_matches ? DEV_FRAME_CTRL : controller_type;
+}
 
-    if (saw_frame) {
-        pthread_mutex_lock(&g_lock);
-        TrackedContainer *tc = find_or_add_container_locked(ulContainer);
-        if (tc) tc->kind = DEV_FRAME_CTRL;
-        pthread_mutex_unlock(&g_lock);
-    } else if (saw_other_ctrl_type) {
-        pthread_mutex_lock(&g_lock);
-        TrackedContainer *tc = find_or_add_container_locked(ulContainer);
-        if (tc) {
-            tc->kind = DEV_OTHER;
-            tc->has_battery = false;
-        }
-        pthread_mutex_unlock(&g_lock);
-    }
-
-    if (!has_battery_write) {
-        return real->vtable->WritePropertyBatch(real, ulContainer, pBatch, unCount);
-    }
-
-    /* Classify container if not yet known */
-    DeviceKind kind = DEV_UNKNOWN;
+/* g_write_lock covers the call and the resulting cache update. */
+static ETrackedPropertyError write_battery_batch(IVRPropertiesObj *real, PropertyContainerHandle_t container,
+                                                  PropertyWrite_t *batch, uint32_t count) {
     pthread_mutex_lock(&g_lock);
-    TrackedContainer *tc = find_or_add_container_locked(ulContainer);
-    if (tc) kind = tc->kind;
-    pthread_mutex_unlock(&g_lock);
-
-    if (kind == DEV_UNKNOWN) {
-        kind = query_container_kind(real, ulContainer);
-        if (kind != DEV_UNKNOWN) {
-            pthread_mutex_lock(&g_lock);
-            tc = find_or_add_container_locked(ulContainer);
-            if (tc) tc->kind = kind;
-            pthread_mutex_unlock(&g_lock);
-        }
-    }
-
-    if (kind != DEV_FRAME_CTRL) {
-        return real->vtable->WritePropertyBatch(real, ulContainer, pBatch, unCount);
-    }
-
-    /* Copy batch so we never mutate caller's float buffers */
-    PropertyWrite_t stack_batch[16];
-    float stack_floats[16];
-    PropertyWrite_t *batch_copy = stack_batch;
-    float *float_copy = stack_floats;
-    bool heap_alloc = false;
-
-    if (unCount > 16) {
-        batch_copy = (PropertyWrite_t *)malloc(unCount * sizeof(PropertyWrite_t));
-        float_copy = (float *)malloc(unCount * sizeof(float));
-        if (!batch_copy || !float_copy) {
-            free(batch_copy);
-            free(float_copy);
-            return real->vtable->WritePropertyBatch(real, ulContainer, pBatch, unCount);
-        }
-        heap_alloc = true;
-    }
-
-    memcpy(batch_copy, pBatch, unCount * sizeof(PropertyWrite_t));
-
-    pthread_mutex_lock(&g_lock);
+    TrackedContainer *tc = find_or_add_container_locked(container);
+    DeviceKind previous_kind = tc->kind;
     BatteryChemistry chem = g_chemistry;
     uint64_t chem_gen = __atomic_load_n(&g_chem_gen, __ATOMIC_ACQUIRE);
-    tc = find_or_add_container_locked(ulContainer);
-    for (uint32_t i = 0; i < unCount; i++) {
-        PropertyWrite_t *e = &batch_copy[i];
-        if (e->prop == Prop_DeviceBatteryPercentage_Float &&
-            e->writeType == PropertyWrite_Set &&
-            e->unTag == k_unFloatPropertyTag &&
-            e->unBufferSize == sizeof(float) &&
-            e->pvBuffer) {
-            float raw_pct;
-            memcpy(&raw_pct, e->pvBuffer, sizeof(float));
-            if (tc) {
+    pthread_mutex_unlock(&g_lock);
+
+    DeviceKind kind = batch_identity(batch, count, false);
+    DeviceKind stored_kind = previous_kind;
+    if (kind == DEV_UNKNOWN) {
+        if (stored_kind == DEV_UNKNOWN) {
+            stored_kind = query_container_kind(real, container);
+        }
+        kind = stored_kind;
+    }
+
+    PropertyWrite_t stack_batch[16];
+    float stack_floats[16];
+    PropertyWrite_t *out = stack_batch;
+    float *converted = stack_floats;
+    if (count > 16) {
+        out = malloc(count * sizeof(*out));
+        converted = malloc(count * sizeof(*converted));
+        if (!out || !converted) {
+            free(out);
+            free(converted);
+            pthread_mutex_lock(&g_lock);
+            tc->has_battery = false;
+            tc->kind = DEV_UNKNOWN;
+            pthread_mutex_unlock(&g_lock);
+            return real->vtable->WritePropertyBatch(real, container, batch, count);
+        }
+    }
+    memcpy(out, batch, count * sizeof(*out));
+    for (uint32_t i = 0; i < count; i++) {
+        /* A failed batch may leave entry results untouched. */
+        out[i].eError = 1;
+        if (kind == DEV_FRAME_CTRL && chem == CHEM_NIMH && is_battery_sample(&batch[i])) {
+            float raw;
+            memcpy(&raw, batch[i].pvBuffer, sizeof(raw));
+            converted[i] = remap_alkaline_to_nimh(raw);
+            out[i].pvBuffer = &converted[i];
+        }
+    }
+    ETrackedPropertyError result = real->vtable->WritePropertyBatch(real, container, out, count);
+
+    DeviceKind accepted_kind = batch_identity(out, count, true);
+    if (accepted_kind == DEV_UNKNOWN) {
+        accepted_kind = stored_kind;
+        for (uint32_t i = 0; i < count; i++) {
+            if (out[i].eError == 0 && is_controller_identity(out[i].prop)) {
+                accepted_kind = query_container_kind(real, container);
+                break;
+            }
+        }
+    }
+
+    pthread_mutex_lock(&g_lock);
+    tc->kind = accepted_kind;
+    if (accepted_kind != DEV_FRAME_CTRL || previous_kind == DEV_OTHER) {
+        tc->has_battery = false;
+    }
+    bool accepted_sample = false;
+    float accepted_raw = 0.0f;
+    for (uint32_t i = 0; i < count; i++) {
+        batch[i].eError = out[i].eError;
+        if (out[i].eError != 0 || batch[i].prop != Prop_DeviceBatteryPercentage_Float) continue;
+        if (batch[i].writeType == PropertyWrite_Erase || batch[i].writeType == PropertyWrite_SetError) {
+            tc->has_battery = false;
+            accepted_sample = false;
+        } else if (is_battery_sample(&batch[i])) {
+            memcpy(&accepted_raw, batch[i].pvBuffer, sizeof(accepted_raw));
+            if (accepted_kind == DEV_FRAME_CTRL) {
+                tc->last_raw_pct = accepted_raw;
                 tc->has_battery = true;
-                tc->last_raw_pct = raw_pct;
             }
-            if (chem == CHEM_NIMH) {
-                float_copy[i] = remap_alkaline_to_nimh(raw_pct);
-                e->pvBuffer = &float_copy[i];
-            }
+            accepted_sample = true;
         }
     }
     pthread_mutex_unlock(&g_lock);
 
-    ETrackedPropertyError res = real->vtable->WritePropertyBatch(real, ulContainer, batch_copy, unCount);
-
-    if (__atomic_load_n(&g_chem_gen, __ATOMIC_ACQUIRE) != chem_gen) {
-        __atomic_store_n(&g_replay_needed, true, __ATOMIC_RELEASE);
+    if (accepted_sample) {
+        if (accepted_kind == DEV_FRAME_CTRL && (kind != accepted_kind ||
+            __atomic_load_n(&g_chem_gen, __ATOMIC_ACQUIRE) != chem_gen)) {
+            __atomic_store_n(&g_replay_needed, true, __ATOMIC_RELEASE);
+        } else if (kind == DEV_FRAME_CTRL && accepted_kind != DEV_FRAME_CTRL && chem == CHEM_NIMH) {
+            /* The same-batch identity failed, but the battery property was accepted. */
+            publish_battery(real, container, accepted_raw);
+        }
     }
-
-    for (uint32_t i = 0; i < unCount; i++) {
-        pBatch[i].eError = batch_copy[i].eError;
+    if (out != stack_batch) {
+        free(out);
+        free(converted);
     }
+    return result;
+}
 
-    if (heap_alloc) {
-        free(batch_copy);
-        free(float_copy);
+static ETrackedPropertyError props_WritePropertyBatch(void *self, PropertyContainerHandle_t ulContainer,
+                                                      PropertyWrite_t *pBatch, uint32_t unCount) {
+    pthread_mutex_lock(&g_write_lock);
+    IVRPropertiesObj *real = __atomic_load_n(&((WrappedProperties *)self)->real, __ATOMIC_ACQUIRE);
+    ETrackedPropertyError result = 1;
+    if (real) {
+        bool relevant = false;
+        for (uint32_t i = 0; pBatch && i < unCount; i++) {
+            if (pBatch[i].prop == Prop_DeviceBatteryPercentage_Float || is_controller_identity(pBatch[i].prop)) {
+                relevant = true;
+                break;
+            }
+        }
+        result = relevant ? write_battery_batch(real, ulContainer, pBatch, unCount)
+                          : real->vtable->WritePropertyBatch(real, ulContainer, pBatch, unCount);
     }
-    return res;
+    pthread_mutex_unlock(&g_write_lock);
+    return result;
 }
 
 static const char *props_GetPropErrorNameFromEnum(void *self, ETrackedPropertyError error) {
@@ -713,12 +732,14 @@ static void provider_Cleanup(void *self) {
         real->vtable->Cleanup(real);
     }
 
+    pthread_mutex_lock(&g_write_lock);
     pthread_mutex_lock(&g_lock);
     __atomic_store_n(&g_wrapped_props.real, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_wrapped_context.real, NULL, __ATOMIC_RELEASE);
     g_container_count = 0;
     g_evict_cursor = 0;
     pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&g_write_lock);
 }
 
 static const char *const *provider_GetInterfaceVersions(void *self) {

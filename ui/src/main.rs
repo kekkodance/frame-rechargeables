@@ -8,7 +8,6 @@
 //! `~/.config/frame-rechargeables/chemistry`.
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -25,7 +24,9 @@ const BINDING_NAME: &str = "__frameRechargeablesSetChemistry";
 const BINDING_APPLY_UPDATE: &str = "__frameRechargeablesApplyUpdate";
 const BINDING_NOTIF_DISPATCHED: &str = "__frameRechargeablesNotifDispatched";
 const DEFAULT_REPO: &str = "kekkodance/frame-rechargeables";
+const UPDATER_UNIT: &str = "frame-rechargeables-updater.service";
 const CDP_HOST: &str = "127.0.0.1";
+const STEAM_UI_ORIGIN: &str = "https://steamloopback.host";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(15);
 const UPDATE_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -87,7 +88,12 @@ fn update_repo() -> String {
     env::var("FRAME_RECHARGEABLES_REPO")
         .ok()
         .filter(|s| is_valid_repo(s))
+        .or_else(|| {
+            let repo = fs::read_to_string(config_dir().join("release-repo")).ok()?;
+            is_valid_repo(repo.trim()).then(|| repo.trim().to_owned())
+        })
         .unwrap_or_else(|| DEFAULT_REPO.to_string())
+        .to_ascii_lowercase()
 }
 
 fn write_atomic_file(dst: &Path, tmp_name: &str, contents: &str) -> io::Result<()> {
@@ -95,13 +101,19 @@ fn write_atomic_file(dst: &Path, tmp_name: &str, contents: &str) -> io::Result<(
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent dir"))?;
     fs::create_dir_all(dir)?;
-    let tmp = dir.join(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp)?;
+    let suffix = random_hex_16().map_err(io::Error::other)?;
+    let tmp = dir.join(format!("{tmp_name}.{suffix}"));
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, dst)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, dst)
+    result
 }
 
 fn read_notified_version() -> Option<String> {
@@ -273,6 +285,7 @@ const WS_POLL_UPDATING_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Debug, PartialEq)]
 enum Json {
     Other,
+    Uint(u64),
     Bool(bool),
     Str(String),
     Arr(Vec<Json>),
@@ -297,6 +310,13 @@ impl Json {
     fn as_arr(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Uint(n) => Some(*n),
             _ => None,
         }
     }
@@ -378,11 +398,8 @@ impl<'a> JsonParser<'a> {
                 _ => break,
             }
         }
-        if self.pos > start {
-            Some(Json::Other)
-        } else {
-            None
-        }
+        let text = std::str::from_utf8(self.bytes.get(start..self.pos)?).ok()?;
+        Some(text.parse().map(Json::Uint).unwrap_or(Json::Other))
     }
 
     fn parse_hex4(&mut self) -> Option<u16> {
@@ -1018,33 +1035,39 @@ impl WebSocket {
 
 /* ---- CDP discovery & session loop ---- */
 
-fn find_shared_js_target(port: u16) -> Option<String> {
-    let body = http_get_localhost(port, "/json").ok()?;
-    let json = JsonParser::parse(&body)?;
-    let items = json.as_arr()?;
-    for item in items {
-        if item.get("title").and_then(Json::as_str) == Some("SharedJSContext") {
-            if let Some(url) = item.get("webSocketDebuggerUrl").and_then(Json::as_str) {
-                return Some(url.to_string());
-            }
-        }
-    }
-    for item in items {
-        if item
-            .get("title")
-            .and_then(Json::as_str)
-            .map(|t| t.contains("SharedJSContext"))
-            .unwrap_or(false)
-        {
-            if let Some(url) = item.get("webSocketDebuggerUrl").and_then(Json::as_str) {
-                return Some(url.to_string());
-            }
-        }
-    }
-    None
+fn is_steam_ui_url(url: &str) -> bool {
+    url == STEAM_UI_ORIGIN || url.strip_prefix(STEAM_UI_ORIGIN).is_some_and(|path| path.starts_with('/'))
 }
 
-fn cdp_send(ws: &mut WebSocket, next_id: &mut u64, method: &str, params_json: Option<&str>) -> io::Result<()> {
+fn select_steam_target(body: &str, port: u16) -> Option<String> {
+    let json = JsonParser::parse(body)?;
+    let items = json.as_arr()?;
+    let mut matches = items.iter().filter_map(|item| {
+        if item.get("title")?.as_str()? != "SharedJSContext" || item.get("type")?.as_str()? != "page"
+            || !is_steam_ui_url(item.get("url")?.as_str()?) {
+            return None;
+        }
+        let url = item.get("webSocketDebuggerUrl")?.as_str()?;
+        let (host, target_port, path) = parse_ws_url(url)?;
+        (target_port == port && matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") &&
+            path.strip_prefix("/devtools/page/").is_some_and(|id| !id.is_empty()))
+            .then_some(url)
+    });
+    let target = matches.next()?;
+    matches.next().is_none().then(|| target.to_owned())
+}
+
+fn find_shared_js_target(port: u16) -> Option<String> {
+    let body = http_get_localhost(port, "/json").ok()?;
+    select_steam_target(&body, port)
+}
+
+fn cdp_send(
+    ws: &mut WebSocket,
+    next_id: &mut u64,
+    method: &str,
+    params_json: Option<&str>,
+) -> io::Result<u64> {
     let id = *next_id;
     *next_id += 1;
     let msg = match params_json {
@@ -1056,23 +1079,29 @@ fn cdp_send(ws: &mut WebSocket, next_id: &mut u64, method: &str, params_json: Op
         ),
         None => format!("{{\"id\":{},\"method\":{}}}", id, json_escape_str(method)),
     };
-    ws.send_text(&msg)
+    ws.send_text(&msg)?;
+    Ok(id)
 }
 
-fn push_chemistry_to_host(ws: &mut WebSocket, next_id: &mut u64, chem: &str) -> io::Result<()> {
-    let expr = format!(
-        "window.__frameRechargeablesUpdateFromHost && window.__frameRechargeablesUpdateFromHost({});",
-        json_escape_str(chem)
-    );
+fn evaluate(ws: &mut WebSocket, next_id: &mut u64, context: u64, expression: &str) -> io::Result<u64> {
     cdp_send(
         ws,
         next_id,
         "Runtime.evaluate",
         Some(&format!(
-            "{{\"expression\":{},\"awaitPromise\":false}}",
-            json_escape_str(&expr)
+            "{{\"contextId\":{},\"expression\":{},\"returnByValue\":true}}",
+            context,
+            json_escape_str(expression)
         )),
     )
+}
+
+fn push_chemistry_to_host(ws: &mut WebSocket, next_id: &mut u64, context: u64, chem: &str) -> io::Result<()> {
+    let expr = format!(
+        "window.__frameRechargeablesUpdateFromHost && window.__frameRechargeablesUpdateFromHost({});",
+        json_escape_str(chem)
+    );
+    evaluate(ws, next_id, context, &expr).map(|_| ())
 }
 
 /* ---- SemVer & background update checker / verified updater ---- */
@@ -1191,65 +1220,19 @@ struct AvailableUpdate {
 
 struct SharedUpdateState {
     available: Mutex<Option<AvailableUpdate>>,
-    updating: AtomicBool,
-    active_phase: Mutex<Option<(String, String)>>,
-    pending_status: Mutex<VecDeque<(String, String)>>,
+    legacy_reload_requested: AtomicBool,
 }
 
 impl SharedUpdateState {
     fn new() -> Self {
         Self {
             available: Mutex::new(None),
-            updating: AtomicBool::new(false),
-            active_phase: Mutex::new(None),
-            pending_status: Mutex::new(VecDeque::new()),
+            legacy_reload_requested: AtomicBool::new(false),
         }
     }
 
-    fn begin_update(&self, tag: &str) {
-        if let Ok(mut queue) = self.pending_status.lock() {
-            queue.clear();
-        }
-        if let Ok(mut phase) = self.active_phase.lock() {
-            *phase = Some(("updating".to_string(), tag.to_string()));
-        }
-    }
-
-    fn push_status(&self, status: &str, message: &str) {
-        if let Ok(mut phase) = self.active_phase.lock() {
-            match status {
-                "updating" | "installing" => {
-                    *phase = Some((status.to_string(), message.to_string()));
-                }
-                "complete" | "error" => {
-                    *phase = None;
-                }
-                _ => {}
-            }
-        }
-        if let Ok(mut queue) = self.pending_status.lock() {
-            if queue.len() >= 16 {
-                queue.pop_front();
-            }
-            queue.push_back((status.to_string(), message.to_string()));
-        }
-    }
-
-    fn peek_status(&self) -> Option<(String, String)> {
-        self.pending_status
-            .lock()
-            .ok()
-            .and_then(|q| q.front().cloned())
-    }
-
-    fn pop_status(&self) {
-        if let Ok(mut queue) = self.pending_status.lock() {
-            queue.pop_front();
-        }
-    }
-
-    fn current_phase(&self) -> Option<(String, String)> {
-        self.active_phase.lock().ok().and_then(|g| g.clone())
+    fn available(&self) -> Option<AvailableUpdate> {
+        self.available.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -1489,8 +1472,7 @@ fn random_hex_16() -> Result<String, String> {
     Ok(hex)
 }
 
-fn create_secure_temp_dir(prefix: &str) -> Result<PathBuf, String> {
-    let base = env::temp_dir();
+fn create_secure_temp_dir(base: &Path, prefix: &str) -> Result<PathBuf, String> {
     let builder = {
         #[cfg(unix)]
         {
@@ -1517,20 +1499,13 @@ fn create_secure_temp_dir(prefix: &str) -> Result<PathBuf, String> {
 }
 
 fn find_sha256sum_line<'a>(sums_text: &'a str, filename: &str) -> Option<&'a str> {
-    sums_text.lines().find(|line| {
-        let trimmed = line.trim();
-        let bytes = trimmed.as_bytes();
-        if bytes.len() <= 65 || !bytes[..64].iter().all(|b| b.is_ascii_hexdigit()) {
-            return false;
-        }
-        let rest = &trimmed[64..];
-        if !rest.starts_with([' ', '\t']) {
-            return false;
-        }
-        let name = rest.trim_start_matches([' ', '\t']);
-        let name = name.strip_prefix('*').unwrap_or(name);
-        name == filename
-    })
+    let mut matching = sums_text.lines().filter(|line| {
+        let bytes = line.as_bytes();
+        bytes.len() > 66 && bytes[..64].iter().all(|b| b.is_ascii_hexdigit())
+            && bytes[64] == b' ' && matches!(bytes[65], b' ' | b'*') && &line[66..] == filename
+    });
+    let line = matching.next()?;
+    matching.next().is_none().then_some(line)
 }
 
 fn extract_installer_error(err_log_path: &Path, status: std::process::ExitStatus) -> String {
@@ -1550,24 +1525,172 @@ fn extract_installer_error(err_log_path: &Path, status: std::process::ExitStatus
     format!("Update installer failed ({}).", status)
 }
 
-fn run_verified_update(tag: &str, update_state: &Arc<SharedUpdateState>) -> Result<(), String> {
-    static UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let repo = update_repo();
-    let base = format!("https://github.com/{}/releases/download/{}", repo, tag);
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UpdateStatus {
+    phase: String,
+    tag: String,
+    message: String,
+}
 
-    let tmp_dir = create_secure_temp_dir("frame-rechargeables-update")?;
+impl UpdateStatus {
+    fn new(phase: &str, tag: &str, message: &str) -> Self {
+        Self {
+            phase: phase.into(),
+            tag: tag.into(),
+            message: message.into(),
+        }
+    }
 
-    let cleanup_tmp = |dir: &Path| {
-        let _ = fs::remove_dir_all(dir);
+    fn path() -> PathBuf {
+        config_dir().join("update-status")
+    }
+
+    fn read() -> Option<Self> {
+        let text = fs::read_to_string(Self::path()).ok()?;
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.splitn(3, '\n');
+        let phase = lines.next()?;
+        let tag = lines.next()?;
+        if !matches!(phase, "updating" | "installing" | "complete" | "error")
+            || !is_valid_release_tag(tag)
+        {
+            return None;
+        }
+        Some(Self::new(phase, tag, lines.next().unwrap_or_default()))
+    }
+
+    fn write(&self) -> io::Result<()> {
+        write_atomic_file(
+            &Self::path(),
+            ".update-status",
+            &format!("{}\n{}\n{}", self.phase, self.tag, self.message),
+        )
+    }
+
+    fn active(&self) -> bool {
+        matches!(self.phase.as_str(), "updating" | "installing")
+    }
+}
+
+fn report_update(phase: &str, tag: &str, message: &str) -> Result<(), String> {
+    UpdateStatus::new(phase, tag, message)
+        .write()
+        .map_err(|e| format!("Could not save update status: {e}"))
+}
+
+fn updater_is_running() -> Option<bool> {
+    let output = Command::new("systemctl")
+        .args(["--user", "show", "-p", "ActiveState", "--value", UPDATER_UNIT])
+        .output()
+        .ok()?;
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "activating" | "active" | "reloading" | "deactivating" => Some(true),
+        "inactive" | "failed" => Some(false),
+        _ => None,
+    }
+}
+
+fn current_update_status() -> Option<UpdateStatus> {
+    let status = UpdateStatus::read()?;
+    let old_enough = fs::metadata(UpdateStatus::path())
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .is_some_and(|age| age >= Duration::from_secs(5));
+    if status.active() && old_enough && updater_is_running() == Some(false)
+        && UpdateStatus::read().as_ref() == Some(&status)
+    {
+        let interrupted = UpdateStatus::new(
+            "error",
+            &status.tag,
+            "The updater stopped before recording a result. Try again.",
+        );
+        let _ = interrupted.write();
+        return Some(interrupted);
+    }
+    Some(status)
+}
+
+fn operation_lock_path() -> io::Result<PathBuf> {
+    let home = env::var_os("HOME")
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| io::Error::other("HOME is unset"))?;
+    Ok(PathBuf::from(home).join(".local/state/frame-rechargeables/operation.lock"))
+}
+
+fn launch_update(tag: &str) -> Result<(), String> {
+    if updater_is_running() == Some(true) {
+        return Err("An update is already in progress.".into());
+    }
+    let lock = operation_lock_path().map_err(|e| e.to_string())?;
+    let binary = env::current_exe().map_err(|e| e.to_string())?;
+    report_update("updating", tag, "")?;
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--user",
+        "--collect",
+        "--expand-environment=no",
+        &format!("--unit={UPDATER_UNIT}"),
+        "--property=Type=exec",
+        "--property=RuntimeMaxSec=12min",
+        "--property=RuntimeDirectory=frame-rechargeables-updater",
+        "--property=RuntimeDirectoryMode=0700",
+        &format!("--setenv=FRAME_RECHARGEABLES_REPO={}", update_repo()),
+    ]);
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
+        let mut setting = std::ffi::OsString::from("--setenv=XDG_CONFIG_HOME=");
+        setting.push(xdg);
+        cmd.arg(setting);
+    }
+    let result = cmd
+        .args([
+            "/bin/sh",
+            "-ec",
+            "exec 9>>\"$1\"\nflock -n 9\nexec \"$2\" --update-worker \"$3\"",
+            "_",
+        ])
+        .arg(&lock)
+        .arg(&binary)
+        .arg(tag)
+        .output();
+    let failure = match result {
+        Ok(output) if output.status.success() => return Ok(()),
+        Ok(output) => format!(
+            "Could not start the updater: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(e) => format!("Could not start the updater: {e}"),
     };
+    report_update("error", tag, &failure)?;
+    Err(failure)
+}
 
+fn run_verified_update(tag: &str, tmp_dir: &Path) -> Result<(), String> {
+    let repo = update_repo();
+    let base = format!("https://github.com/{repo}/releases/download/{tag}");
     let sums_path = tmp_dir.join("SHA256SUMS.txt");
+    let signature = tmp_dir.join("SHA256SUMS.txt.sig");
     let install_path = tmp_dir.join("install.sh");
     let err_log_path = tmp_dir.join("install.err");
+    let public_key = config_dir().join("release-signing.pub");
+    let key = fs::read_to_string(&public_key)
+        .map_err(|_| "No trusted release key is installed.".to_string())?;
+    let key = key.trim();
+    if key.lines().count() != 1 || !key.starts_with("ssh-ed25519 ") {
+        return Err("The trusted release public key is invalid.".into());
+    }
+    let signers = tmp_dir.join("allowed_signers");
+    fs::write(&signers, format!("frame-rechargeables {key}\n")).map_err(|e| e.to_string())?;
 
-    for (name, dst) in [("SHA256SUMS.txt", &sums_path), ("install.sh", &install_path)] {
-        let url = format!("{}/{}", base, name);
+    for (name, dst) in [
+        ("SHA256SUMS.txt", &sums_path),
+        ("SHA256SUMS.txt.sig", &signature),
+        ("install.sh", &install_path),
+    ] {
+        let url = format!("{base}/{name}");
         let status = Command::new("curl")
             .args([
                 "-fsSL",
@@ -1583,439 +1706,362 @@ fn run_verified_update(tag: &str, update_state: &Arc<SharedUpdateState>) -> Resu
             ])
             .arg(dst)
             .status()
-            .map_err(|e| {
-                cleanup_tmp(&tmp_dir);
-                format!("failed to run curl for {}: {}", name, e)
-            })?;
+            .map_err(|e| format!("failed to run curl for {name}: {e}"))?;
         if !status.success() {
-            cleanup_tmp(&tmp_dir);
-            return Err(format!("failed to download {} for {}", name, tag));
+            return Err(format!("failed to download {name} for {tag}"));
         }
     }
 
-    let sums_text = fs::read_to_string(&sums_path).map_err(|e| {
-        cleanup_tmp(&tmp_dir);
-        format!("failed to read SHA256SUMS.txt: {}", e)
-    })?;
-    let install_sum_line = find_sha256sum_line(&sums_text, "install.sh");
-    let Some(sum_line) = install_sum_line else {
-        cleanup_tmp(&tmp_dir);
-        return Err(format!("SHA256SUMS.txt for {} is missing install.sh entry", tag));
-    };
-    let verify_path = tmp_dir.join("verify.sha256");
-    fs::write(&verify_path, format!("{}\n", sum_line)).map_err(|e| {
-        cleanup_tmp(&tmp_dir);
-        format!("failed to write verify.sha256: {}", e)
-    })?;
+    let manifest = fs::File::open(&sums_path).map_err(|e| e.to_string())?;
+    let verified = Command::new("ssh-keygen")
+        .args([
+            "-Y", "verify", "-I", "frame-rechargeables",
+            "-n", "frame-rechargeables-release", "-f",
+        ])
+        .arg(&signers)
+        .arg("-s")
+        .arg(&signature)
+        .stdin(manifest)
+        .status()
+        .map_err(|e| format!("Could not verify the release signature: {e}"))?;
+    if !verified.success() {
+        return Err("Release signature verification failed.".into());
+    }
+    let sums_text = fs::read_to_string(&sums_path).map_err(|e| e.to_string())?;
+    let release_header = format!("# frame-rechargeables {repo} {tag}");
+    if sums_text.lines().next() != Some(release_header.as_str()) {
+        return Err("The signed manifest identifies a different repository or version.".into());
+    }
+    let sum_line = find_sha256sum_line(&sums_text, "install.sh")
+        .ok_or_else(|| format!("SHA256SUMS.txt for {tag} needs exactly one install.sh entry."))?;
+    fs::write(tmp_dir.join("verify.sha256"), format!("{sum_line}\n")).map_err(|e| e.to_string())?;
 
     let verify_status = Command::new("sha256sum")
         .args(["-c", "verify.sha256"])
-        .current_dir(&tmp_dir)
+        .current_dir(tmp_dir)
         .status()
-        .map_err(|e| {
-            cleanup_tmp(&tmp_dir);
-            format!("failed to run sha256sum: {}", e)
-        })?;
+        .map_err(|e| format!("failed to run sha256sum: {e}"))?;
     if !verify_status.success() {
-        cleanup_tmp(&tmp_dir);
         return Err("SHA-256 verification failed for install.sh".to_string());
     }
+    report_update("installing", tag, "")?;
 
-    update_state.push_status("installing", tag);
-
-    // Launch install.sh in a transient systemd user unit outside frame-rechargeables-ui.service's
-    // cgroup so restarting this service during upgrade does not kill the installer mid-flight.
-    // On success the transient unit cleans up tmp_dir itself; on failure it leaves install.err
-    // for us to read and report concisely before we remove tmp_dir.
-    let unit_name = format!("frame-rechargeables-updater-{}-{}", std::process::id(), seq);
-    let mut cmd = Command::new("systemd-run");
-    cmd.args([
-        "--user",
-        "--wait",
-        &format!("--unit={}", unit_name),
-        "--collect",
-        &format!("--setenv=FRAME_RECHARGEABLES_REPO={}", repo),
-        &format!("--setenv=FRAME_RECHARGEABLES_VERSION={}", tag),
-        "--setenv=FRAME_RECHARGEABLES_AUTO_RESTART=1",
-        "--setenv=NO_COLOR=1",
-        "/bin/sh",
-        "-c",
-        "trap 'rm -rf \"$1\"' HUP INT TERM; rc=0; /bin/sh \"$2\" 2>\"$3\" || rc=$?; if [ \"$rc\" -eq 0 ]; then rm -rf \"$1\"; fi; exit \"$rc\"",
-        "_",
-    ])
-    .arg(&tmp_dir)
-    .arg(&install_path)
-    .arg(&err_log_path);
-
-    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
-        let bus = format!("{}/bus", xdg);
-        if !xdg.is_empty()
-            && Path::new(&bus).exists()
-            && env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default().is_empty()
-        {
-            cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", bus));
-        }
+    let err_log = fs::File::create(&err_log_path).map_err(|e| e.to_string())?;
+    let status = Command::new("/bin/sh")
+        .arg(&install_path)
+        .stderr(err_log)
+        .env("FRAME_RECHARGEABLES_REPO", &repo)
+        .env("FRAME_RECHARGEABLES_VERSION", tag)
+        .env("FRAME_RECHARGEABLES_RELEASE_KEY", &public_key)
+        .env("FRAME_RECHARGEABLES_AUTO_RESTART", "1")
+        .env("FRAME_RECHARGEABLES_NO_RESTART", "0")
+        .env("NO_COLOR", "1")
+        .status()
+        .map_err(|e| format!("Could not run the installer: {e}"))?;
+    if !status.success() {
+        return Err(extract_installer_error(&err_log_path, status));
     }
-
-    let out = cmd.output().map_err(|e| {
-        cleanup_tmp(&tmp_dir);
-        format!("failed to start systemd-run updater: {}", e)
-    })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if !stderr.is_empty() {
-            log(&format!("systemd-run stderr: {}", stderr));
-        }
-        let msg = extract_installer_error(&err_log_path, out.status);
-        cleanup_tmp(&tmp_dir);
-        return Err(msg);
-    }
-    cleanup_tmp(&tmp_dir);
     Ok(())
 }
 
-fn push_update_notification(
+#[cfg(unix)]
+fn inherited_operation_lock() -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let lock = fs::metadata(operation_lock_path()?)?;
+    let fd = fs::metadata("/proc/self/fd/9")?;
+    Ok(lock.dev() == fd.dev() && lock.ino() == fd.ino()
+        && Command::new("flock").args(["-n", "9"]).status()?.success())
+}
+
+#[cfg(not(unix))]
+fn inherited_operation_lock() -> io::Result<bool> {
+    Ok(false)
+}
+
+fn update_worker(tag: &str) -> Result<(), String> {
+    if !is_valid_release_tag(tag) || !inherited_operation_lock().unwrap_or(false) {
+        return Err("The updater needs a valid release tag and the shared operation lock.".into());
+    }
+    let runtime = env::var_os("RUNTIME_DIRECTORY")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    let result = create_secure_temp_dir(&runtime, "release").and_then(|dir| {
+        let result = run_verified_update(tag, &dir);
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            log(&format!("Failed to remove {}: {e}", dir.display()));
+        }
+        result
+    });
+    match result {
+        Ok(()) => report_update("complete", tag, ""),
+        Err(e) => {
+            report_update("error", tag, &e)?;
+            Err(e)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct UpdateOffer {
+    release: AvailableUpdate,
+    token: String,
+    used: bool,
+    notified: bool,
+}
+
+fn push_update_offer(
     ws: &mut WebSocket,
     next_id: &mut u64,
-    upd: &AvailableUpdate,
+    context: u64,
+    offer: Option<&UpdateOffer>,
 ) -> io::Result<()> {
-    let expr = format!(
-        "window.__frameRechargeablesNotifyUpdate && window.__frameRechargeablesNotifyUpdate({}, {}, {});",
-        json_escape_str(&upd.tag),
+    let args = offer.map_or_else(|| "null".to_owned(), |offer| format!(
+        "{}, {}, {}, {}, {}",
+        json_escape_str(&offer.release.tag),
         json_escape_str(env!("CARGO_PKG_VERSION")),
-        if upd.is_prerelease { "true" } else { "false" }
-    );
-    cdp_send(
-        ws,
-        next_id,
-        "Runtime.evaluate",
-        Some(&format!(
-            "{{\"expression\":{},\"awaitPromise\":false}}",
-            json_escape_str(&expr)
-        )),
-    )
+        offer.release.is_prerelease,
+        json_escape_str(&offer.token),
+        !offer.notified,
+    ));
+    let expr = format!("window.__frameRechargeablesNotifyUpdate?.({args});");
+    evaluate(ws, next_id, context, &expr).map(|_| ())
 }
 
 fn push_update_status(
     ws: &mut WebSocket,
     next_id: &mut u64,
-    status: &str,
-    message: &str,
+    context: u64,
+    status: Option<&UpdateStatus>,
 ) -> io::Result<()> {
-    let expr = format!(
-        "window.__frameRechargeablesOnUpdateStatus && window.__frameRechargeablesOnUpdateStatus({}, {});",
-        json_escape_str(status),
-        json_escape_str(message)
-    );
-    cdp_send(
-        ws,
-        next_id,
-        "Runtime.evaluate",
-        Some(&format!(
-            "{{\"expression\":{},\"awaitPromise\":false}}",
-            json_escape_str(&expr)
-        )),
-    )
+    let args = status.map_or_else(|| "null".to_owned(), |status| format!(
+        "{}, {}, {}", json_escape_str(&status.phase), json_escape_str(&status.tag), json_escape_str(&status.message)
+    ));
+    let expr = format!("window.__frameRechargeablesOnUpdateStatus?.({args});");
+    evaluate(ws, next_id, context, &expr).map(|_| ())
 }
 
-fn run_session(ws_url: &str, update_state: &Arc<SharedUpdateState>) -> io::Result<()> {
-    log(&format!("Connecting to SharedJSContext: {}", ws_url));
-    let mut ws = WebSocket::connect(ws_url)?;
-    let mut next_id = 1u64;
+struct SteamContext {
+    id: u64,
+    first_binding_request: u64,
+    injection_request: u64,
+    ready: bool,
+    refresh: bool,
+    chemistry: &'static str,
+    offer: Option<UpdateOffer>,
+    status: Option<UpdateStatus>,
+}
 
-    let mut last_chem = read_chemistry();
-    let mut last_config_poll = Instant::now();
-    let mut acked_update_tag: Option<String> = None;
-    let mut last_notify_attempt: Option<(String, Instant)> = None;
-
-    let script = build_inject_script();
-    let script_escaped = json_escape_str(&script);
-    let chem_binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_NAME));
-    let update_binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_APPLY_UPDATE));
-    let notif_ack_binding_params = format!("{{\"name\":{}}}", json_escape_str(BINDING_NOTIF_DISPATCHED));
-
-    cdp_send(&mut ws, &mut next_id, "Runtime.enable", None)?;
-    cdp_send(&mut ws, &mut next_id, "Page.enable", None)?;
-    cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
-    cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
-    cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&notif_ack_binding_params))?;
-    cdp_send(
-        &mut ws,
-        &mut next_id,
-        "Page.addScriptToEvaluateOnNewDocument",
-        Some(&format!("{{\"source\":{}}}", script_escaped)),
-    )?;
-    cdp_send(
-        &mut ws,
-        &mut next_id,
-        "Runtime.evaluate",
-        Some(&format!("{{\"expression\":{},\"awaitPromise\":false}}", script_escaped)),
-    )?;
-    push_update_status(
-        &mut ws,
-        &mut next_id,
-        "complete",
-        &format!("v{}", env!("CARGO_PKG_VERSION")),
-    )?;
-    if let Some((phase, active_tag)) = update_state.current_phase() {
-        push_update_status(&mut ws, &mut next_id, &phase, &active_tag)?;
+impl SteamContext {
+    fn inject(ws: &mut WebSocket, next_id: &mut u64, id: u64) -> io::Result<Self> {
+        let first_binding_request = *next_id;
+        for binding in [BINDING_NAME, BINDING_APPLY_UPDATE, BINDING_NOTIF_DISPATCHED] {
+            let params = format!("{{\"name\":{},\"executionContextId\":{id}}}", json_escape_str(binding));
+            cdp_send(ws, next_id, "Runtime.addBinding", Some(&params))?;
+        }
+        let injection_request = evaluate(ws, next_id, id, &build_inject_script())?;
+        Ok(Self {
+            id, first_binding_request, injection_request, ready: false, refresh: true,
+            chemistry: read_chemistry(), offer: None, status: None,
+        })
     }
-    log("Sent Battery Chemistry UI injection commands to SharedJSContext");
+
+    fn sync(&mut self, ws: &mut WebSocket, next_id: &mut u64, available: Option<AvailableUpdate>) -> io::Result<()> {
+        let chemistry = read_chemistry();
+        if self.refresh || chemistry != self.chemistry {
+            push_chemistry_to_host(ws, next_id, self.id, chemistry)?;
+            self.chemistry = chemistry;
+        }
+
+        let status = current_update_status();
+        let available = available.filter(|release| {
+            !status.as_ref().is_some_and(|s| s.tag == release.tag && s.phase == "complete")
+        });
+        let changed = self.offer.as_ref().map(|offer| &offer.release) != available.as_ref();
+        let retry = self.offer.as_ref().is_some_and(|offer| {
+            offer.used && status.as_ref().is_some_and(|s| s.tag == offer.release.tag && s.phase == "error")
+        });
+        if changed || retry {
+            self.offer = available.map(|release| -> io::Result<_> {
+                let notified = !release.force_notify && read_notified_version().as_deref() == Some(release.tag.as_str());
+                let token = random_hex_16().map_err(io::Error::other)?;
+                Ok(UpdateOffer { release, token, used: false, notified })
+            }).transpose()?;
+        }
+        if self.refresh || changed || retry {
+            push_update_offer(ws, next_id, self.id, self.offer.as_ref())?;
+        }
+        if self.refresh || status != self.status {
+            push_update_status(ws, next_id, self.id, status.as_ref())?;
+            self.status = status;
+        }
+        self.refresh = false;
+        Ok(())
+    }
+
+    fn handle_binding(&mut self, ws: &mut WebSocket, next_id: &mut u64, params: &Json, state: &SharedUpdateState) -> io::Result<()> {
+        if !self.ready || params.get("executionContextId").and_then(Json::as_u64) != Some(self.id) {
+            return Ok(());
+        }
+        let Some(payload) = params.get("payload").and_then(Json::as_str) else { return Ok(()); };
+        match params.get("name").and_then(Json::as_str) {
+            Some(BINDING_NAME) => match write_chemistry(payload) {
+                Ok(Some(saved)) => self.chemistry = saved,
+                Ok(None) => {}
+                Err(e) => {
+                    log(&format!("Error saving chemistry: {e}"));
+                    push_chemistry_to_host(ws, next_id, self.id, read_chemistry())?;
+                }
+            },
+            Some(BINDING_NOTIF_DISPATCHED) => {
+                if let Some(offer) = self.offer.as_mut().filter(|o| o.release.tag == payload && !o.notified) {
+                    offer.notified = true;
+                    if !offer.release.force_notify {
+                        if let Err(e) = write_notified_version(payload) { log(&format!("Could not record notification: {e}")); }
+                    }
+                }
+            }
+            Some(BINDING_APPLY_UPDATE) => {
+                let Some((tag, token)) = payload.split_once(' ') else { return Ok(()); };
+                let Some(offer) = self.offer.as_mut().filter(|o| !o.used && o.release.tag == tag && o.token == token)
+                    else { return Ok(()); };
+                if state.available().as_ref() != Some(&offer.release) { return Ok(()); }
+                offer.used = true;
+                if let Err(e) = launch_update(tag) {
+                    offer.used = false;
+                    let error = UpdateStatus::new("error", tag, &e);
+                    push_update_status(ws, next_id, self.id, Some(&error))?;
+                    log(&e);
+                }
+                self.refresh = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn main_world_id(params: &Json, root_frame: &str) -> Option<u64> {
+    let context = params.get("context")?;
+    let aux = context.get("auxData")?;
+    if context.get("origin")?.as_str()? == STEAM_UI_ORIGIN
+        && aux.get("isDefault")?.as_bool()? && aux.get("frameId")?.as_str()? == root_frame {
+        context.get("id")?.as_u64()
+    } else {
+        None
+    }
+}
+
+fn run_session(ws_url: &str, state: &SharedUpdateState) -> io::Result<()> {
+    log(&format!("Connecting to SharedJSContext: {ws_url}"));
+    let mut ws = WebSocket::connect(ws_url)?;
+    ws.set_poll_interval(WS_POLL_UPDATING_INTERVAL)?;
+    let mut next_id = 1;
+    cdp_send(&mut ws, &mut next_id, "Page.enable", None)?;
+    let frame_request = cdp_send(&mut ws, &mut next_id, "Page.getFrameTree", None)?;
+    let mut root_frame = String::new();
+    let mut context: Option<SteamContext> = None;
+    let mut last_poll = Instant::now();
+    let mut last_ready = Instant::now();
+    let mut reload_requested = None;
 
     loop {
-        while let Some((status, message)) = update_state.peek_status() {
-            push_update_status(&mut ws, &mut next_id, &status, &message)?;
-            update_state.pop_status();
+        if let Some(ctx) = context.as_mut() {
+            if ctx.ready && (ctx.refresh || last_poll.elapsed() >= WS_POLL_UPDATING_INTERVAL) {
+                ctx.sync(&mut ws, &mut next_id, state.available())?;
+                last_poll = Instant::now();
+            }
         }
-
-        if let Ok(guard) = update_state.available.lock() {
-            if let Some(upd) = guard.as_ref().cloned() {
-                drop(guard);
-                let already_acked = acked_update_tag.as_deref() == Some(upd.tag.as_str());
-                let already_notified = !upd.force_notify
-                    && read_notified_version().as_deref() == Some(upd.tag.as_str());
-                let recently_tried = last_notify_attempt
-                    .as_ref()
-                    .is_some_and(|(t, at)| t == &upd.tag && at.elapsed() < Duration::from_secs(60));
-                if !already_acked && !already_notified && !recently_tried {
-                    push_update_notification(&mut ws, &mut next_id, &upd)?;
-                    log(&format!("Sent native update notification for {}", upd.tag));
-                    last_notify_attempt = Some((upd.tag, Instant::now()));
+        if context.as_ref().is_some_and(|ctx| ctx.ready) {
+            last_ready = Instant::now();
+        } else if last_ready.elapsed() >= Duration::from_secs(30) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "SteamUI main context was not ready"));
+        }
+        let Some(raw) = ws.recv_text_or_tick()? else { continue; };
+        let Some(msg) = JsonParser::parse(&raw) else { continue; };
+        if let Some(request) = msg.get("id").and_then(Json::as_u64) {
+            if request == frame_request {
+                root_frame = msg.get("result").and_then(|r| r.get("frameTree"))
+                    .and_then(|tree| tree.get("frame")).and_then(|frame| frame.get("id"))
+                    .and_then(Json::as_str).filter(|id| !id.is_empty())
+                    .ok_or_else(|| io::Error::other("CDP did not identify a main frame"))?.to_owned();
+                cdp_send(&mut ws, &mut next_id, "Runtime.enable", None)?;
+            } else if Some(request) == reload_requested && msg.get("error").is_some() {
+                return Err(io::Error::other("SteamUI could not reload its legacy injection"));
+            } else if let Some(ctx) = context.as_mut() {
+                if (ctx.first_binding_request..ctx.injection_request).contains(&request) && msg.get("error").is_some() {
+                    return Err(io::Error::other("CDP could not bind to the SteamUI main context"));
                 }
-            }
-        }
-
-        let poll_interval = if update_state.updating.load(Ordering::Relaxed) {
-            WS_POLL_UPDATING_INTERVAL
-        } else {
-            WS_POLL_IDLE_INTERVAL
-        };
-        ws.set_poll_interval(poll_interval)?;
-
-        let maybe_raw = ws.recv_text_or_tick()?;
-        if last_config_poll.elapsed() >= WS_POLL_IDLE_INTERVAL {
-            last_config_poll = Instant::now();
-            let chem = read_chemistry();
-            if chem != last_chem {
-                last_chem = chem;
-                log(&format!("Detected external config change: chemistry={}", chem));
-                push_chemistry_to_host(&mut ws, &mut next_id, chem)?;
-            }
-        }
-        let Some(raw) = maybe_raw else {
-            continue;
-        };
-        let Some(msg) = JsonParser::parse(&raw) else {
-            continue;
-        };
-        let Some(method) = msg.get("method").and_then(Json::as_str) else {
-            if let Some(err) = msg.get("error") {
-                let err_msg = err
-                    .get("message")
-                    .and_then(Json::as_str)
-                    .unwrap_or("unknown CDP error");
-                log(&format!("CDP command error: {}", err_msg));
-            } else if let Some(exc) = msg
-                .get("result")
-                .and_then(|r| r.get("exceptionDetails"))
-            {
-                let text = exc
-                    .get("text")
-                    .and_then(Json::as_str)
-                    .unwrap_or("uncaught JS exception");
-                log(&format!("CDP evaluate exception: {}", text));
-            }
-            continue;
-        };
-
-        if method == "Runtime.bindingCalled" {
-            if let Some(params) = msg.get("params") {
-                let name = params.get("name").and_then(Json::as_str);
-                let payload = params.get("payload").and_then(Json::as_str);
-                if name == Some(BINDING_NAME) {
-                    if let Some(val) = payload {
-                        match write_chemistry(val) {
-                            Ok(Some(saved)) => {
-                                last_chem = saved;
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                log(&format!("Error saving chemistry: {}", e));
-                                push_chemistry_to_host(&mut ws, &mut next_id, last_chem)?;
-                            }
+                if request == ctx.injection_request {
+                    match msg.get("result").and_then(|r| r.get("result")).and_then(|r| r.get("value")).and_then(Json::as_str) {
+                        Some("ready") => {
+                            ctx.ready = true;
+                            log("Injected Battery Chemistry UI into the SteamUI main context");
                         }
-                    }
-                } else if name == Some(BINDING_NOTIF_DISPATCHED) {
-                    if let Some(dispatched_tag) = payload {
-                        if is_valid_release_tag(dispatched_tag) {
-                            acked_update_tag = Some(dispatched_tag.to_string());
-                            let is_force = update_state
-                                .available
-                                .lock()
-                                .ok()
-                                .and_then(|g| {
-                                    g.as_ref()
-                                        .map(|u| u.tag == dispatched_tag && u.force_notify)
-                                })
-                                .unwrap_or(false);
-                            if !is_force {
-                                if let Err(e) = write_notified_version(dispatched_tag) {
-                                    log(&format!("Failed to record notified_version: {}", e));
-                                } else {
-                                    log(&format!(
-                                        "Confirmed native update notification delivery for {}",
-                                        dispatched_tag
-                                    ));
-                                }
-                            }
+                        Some("legacy") if !state.legacy_reload_requested.swap(true, Ordering::AcqRel) => {
+                            reload_requested = Some(cdp_send(&mut ws, &mut next_id, "Page.reload", None)?);
                         }
-                    }
-                } else if name == Some(BINDING_APPLY_UPDATE) {
-                    if let Some(requested_tag) = payload {
-                        if !is_valid_release_tag(requested_tag) {
-                            log(&format!("Ignoring invalid update tag: {}", requested_tag));
-                            push_update_status(
-                                &mut ws,
-                                &mut next_id,
-                                "error",
-                                "Invalid update tag.",
-                            )?;
-                        } else if update_state
-                            .updating
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        {
-                            let tag_owned = requested_tag.to_string();
-                            let state_clone = Arc::clone(update_state);
-                            state_clone.begin_update(&tag_owned);
-                            log(&format!("Starting verified update to {}", tag_owned));
-                            thread::spawn(move || {
-                                // Confirm requested tag matches our cached update, or refresh on demand
-                                // if the daemon restarted while the notification sat in the QAM tray.
-                                let mut expected = state_clone
-                                    .available
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.clone());
-                                let mut check_err: Option<String> = None;
-                                if expected.as_ref().map(|u| u.tag.as_str()) != Some(tag_owned.as_str()) {
-                                    match check_for_update() {
-                                        Ok(Some(fresh)) => {
-                                            if let Ok(mut g) = state_clone.available.lock() {
-                                                *g = Some(fresh.clone());
-                                            }
-                                            expected = Some(fresh);
-                                        }
-                                        Ok(None) => {}
-                                        Err(e) => {
-                                            check_err = Some(e);
-                                        }
-                                    }
-                                }
-                                if expected.as_ref().map(|u| u.tag.as_str()) != Some(tag_owned.as_str()) {
-                                    let err_msg = if let Some(e) = check_err {
-                                        format!("Could not verify update: {}", e)
-                                    } else {
-                                        "Requested update version is no longer available.".to_string()
-                                    };
-                                    log(&format!(
-                                        "Rejecting update request {}: {}",
-                                        tag_owned, err_msg
-                                    ));
-                                    state_clone.push_status("error", &err_msg);
-                                    state_clone.updating.store(false, Ordering::SeqCst);
-                                    return;
-                                }
-
-                                match run_verified_update(&tag_owned, &state_clone) {
-                                    Ok(()) => {
-                                        log(&format!("Update to {} completed", tag_owned));
-                                        state_clone.push_status("complete", &tag_owned);
-                                        state_clone.updating.store(false, Ordering::SeqCst);
-                                    }
-                                    Err(e) => {
-                                        log(&format!("Update to {} failed: {}", tag_owned, e));
-                                        state_clone.push_status("error", &e);
-                                        state_clone.updating.store(false, Ordering::SeqCst);
-                                    }
-                                }
-                            });
-                        } else if let Some((phase, active_tag)) = update_state.current_phase() {
-                            if active_tag == requested_tag {
-                                push_update_status(&mut ws, &mut next_id, &phase, &active_tag)?;
-                            } else {
-                                push_update_status(
-                                    &mut ws,
-                                    &mut next_id,
-                                    "error",
-                                    "An update is already in progress.",
-                                )?;
-                            }
-                        } else {
-                            push_update_status(
-                                &mut ws,
-                                &mut next_id,
-                                "error",
-                                "An update is already in progress.",
-                            )?;
-                        }
+                        Some("legacy") => return Err(io::Error::other("Restart Steam to replace its legacy Battery Chemistry UI")),
+                        _ => return Err(io::Error::other("SteamUI rejected the Battery Chemistry injection")),
                     }
                 }
             }
-        } else if method == "Runtime.consoleAPICalled" {
-            if let Some(args) = msg
-                .get("params")
-                .and_then(|p| p.get("args"))
-                .and_then(Json::as_arr)
-            {
-                let first = args
-                    .first()
-                    .and_then(|a| a.get("value"))
-                    .and_then(Json::as_str);
-                if first == Some("[frame-rechargeables-ui]") {
-                    let parts: Vec<&str> = args
-                        .iter()
-                        .skip(1)
-                        .filter_map(|a| {
-                            a.get("value")
-                                .and_then(Json::as_str)
-                                .or_else(|| a.get("description").and_then(Json::as_str))
-                        })
-                        .collect();
-                    if !parts.is_empty() {
-                        log(&format!("[js] {}", parts.join(" ")));
+            continue;
+        }
+
+        match msg.get("method").and_then(Json::as_str) {
+            Some("Runtime.executionContextCreated") => {
+                if let Some(id) = msg.get("params").and_then(|p| main_world_id(p, &root_frame)) {
+                    if !root_frame.is_empty() && context.as_ref().is_none_or(|ctx| ctx.id != id) {
+                        context = Some(SteamContext::inject(&mut ws, &mut next_id, id)?);
                     }
                 }
             }
-        } else if method == "Page.loadEventFired" {
-            let chem = read_chemistry();
-            last_chem = chem;
-            last_config_poll = Instant::now();
-            acked_update_tag = None;
-            last_notify_attempt = None;
-            let reload_script = json_escape_str(&build_inject_script());
-            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
-            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
-            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&notif_ack_binding_params))?;
-            cdp_send(
-                &mut ws,
-                &mut next_id,
-                "Runtime.evaluate",
-                Some(&format!("{{\"expression\":{},\"awaitPromise\":false}}", reload_script)),
-            )?;
-        } else if method == "Runtime.executionContextCreated" {
-            let chem = read_chemistry();
-            last_chem = chem;
-            last_config_poll = Instant::now();
-            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&chem_binding_params))?;
-            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&update_binding_params))?;
-            cdp_send(&mut ws, &mut next_id, "Runtime.addBinding", Some(&notif_ack_binding_params))?;
-            push_chemistry_to_host(&mut ws, &mut next_id, chem)?;
+            Some("Runtime.executionContextsCleared") => context = None,
+            Some("Runtime.executionContextDestroyed") => {
+                let destroyed = msg.get("params").and_then(|p| p.get("executionContextId")).and_then(Json::as_u64);
+                if context.as_ref().is_some_and(|ctx| Some(ctx.id) == destroyed) { context = None; }
+            }
+            Some("Page.frameNavigated") => {
+                if let Some(frame) = msg.get("params").and_then(|p| p.get("frame")).filter(|f| f.get("parentId").is_none()) {
+                    if let Some(id) = frame.get("id").and_then(Json::as_str).filter(|id| *id != root_frame) {
+                        root_frame = id.to_owned();
+                        context = None;
+                    }
+                }
+            }
+            Some("Page.loadEventFired") => {
+                if let Some(ctx) = context.as_mut() { ctx.refresh = true; }
+            }
+            Some("Runtime.bindingCalled") => {
+                if let (Some(ctx), Some(params)) = (context.as_mut(), msg.get("params")) {
+                    ctx.handle_binding(&mut ws, &mut next_id, params, state)?;
+                }
+            }
+            Some("Runtime.consoleAPICalled") => {
+                if let Some(args) = msg.get("params").and_then(|p| p.get("args")).and_then(Json::as_arr) {
+                    if args.first().and_then(|a| a.get("value")).and_then(Json::as_str) == Some("[frame-rechargeables-ui]") {
+                        let parts: Vec<_> = args.iter().skip(1).filter_map(|a| {
+                            a.get("value").or_else(|| a.get("description")).and_then(Json::as_str)
+                        }).collect();
+                        if !parts.is_empty() { log(&format!("[js] {}", parts.join(" "))); }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
 
 fn main() {
+    if let [_, mode, tag] = env::args().collect::<Vec<_>>().as_slice() {
+        if mode == "--update-worker" {
+            if let Err(e) = update_worker(tag) {
+                log(&e);
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     let port = cdp_port();
     if !config_file().exists() {
         let _ = write_chemistry("nimh");
@@ -2323,8 +2369,8 @@ mod tests {
 
     #[test]
     fn test_create_secure_temp_dir() {
-        let dir1 = create_secure_temp_dir("frame-rechargeables-test").expect("dir1");
-        let dir2 = create_secure_temp_dir("frame-rechargeables-test").expect("dir2");
+        let dir1 = create_secure_temp_dir(&env::temp_dir(), "frame-rechargeables-test").expect("dir1");
+        let dir2 = create_secure_temp_dir(&env::temp_dir(), "frame-rechargeables-test").expect("dir2");
         assert_ne!(dir1, dir2);
         assert!(dir1.is_dir());
         assert!(dir2.is_dir());
@@ -2339,7 +2385,7 @@ mod tests {
     }
 
     #[test]
-    fn test_repo_validation_ws_url_and_shared_update_state() {
+    fn test_repo_validation_ws_url_and_manifest_entries() {
         assert!(is_valid_repo("kekkodance/frame-rechargeables"));
         assert!(is_valid_repo("user-1/repo.name_2"));
         assert!(!is_valid_repo("noslash"));
@@ -2370,31 +2416,31 @@ mod tests {
         assert!(find_sha256sum_line(sums, "uninstall.sh").unwrap().starts_with("fedcba98"));
         assert_eq!(find_sha256sum_line("# comment install.sh\n", "install.sh"), None);
 
-        let st = SharedUpdateState::new();
-        st.push_status("error", "stale");
-        st.begin_update("v0.2.2");
-        assert_eq!(st.peek_status(), None);
-        assert_eq!(
-            st.current_phase(),
-            Some(("updating".to_string(), "v0.2.2".to_string()))
-        );
-        st.push_status("installing", "v0.2.2");
-        assert_eq!(
-            st.current_phase(),
-            Some(("installing".to_string(), "v0.2.2".to_string()))
-        );
-        st.push_status("error", "boom");
-        assert_eq!(st.current_phase(), None);
-        assert_eq!(
-            st.peek_status(),
-            Some(("installing".to_string(), "v0.2.2".to_string()))
-        );
-        st.pop_status();
-        assert_eq!(
-            st.peek_status(),
-            Some(("error".to_string(), "boom".to_string()))
-        );
-        st.pop_status();
-        assert_eq!(st.peek_status(), None);
+        assert_eq!(find_sha256sum_line(&format!("{sums}{sums}"), "install.sh"), None);
+    }
+
+    #[test]
+    fn test_durable_update_status_requires_a_phase_and_tag() {
+        let installing = UpdateStatus::parse("installing\nv0.2.2\n").unwrap();
+        assert!(installing.active());
+        let error = UpdateStatus::parse("error\nv0.2.2\nRestart failed.").unwrap();
+        assert!(!error.active());
+        assert_eq!(error, UpdateStatus::new("error", "v0.2.2", "Restart failed."));
+        assert_eq!(UpdateStatus::parse("success\nv0.2.2\n"), None);
+        assert_eq!(UpdateStatus::parse("complete\nlatest\n"), None);
+    }
+
+    #[test]
+    fn test_cdp_target_and_main_world_must_match() {
+        let target = r#"[{"type":"page","title":"SharedJSContext","url":"https://steamloopback.host/routes/library/home","webSocketDebuggerUrl":"ws://127.0.0.1:8080/devtools/page/123"}]"#;
+        assert!(select_steam_target(target, 8080).is_some());
+        assert!(select_steam_target(target, 8081).is_none());
+        assert!(select_steam_target(&target.replace("steamloopback.host", "steamloopback.host.invalid"), 8080).is_none());
+
+        let context = r#"{"context":{"id":17,"origin":"https://steamloopback.host","auxData":{"isDefault":true,"frameId":"root"}}}"#;
+        let main_world = |input, frame| main_world_id(&JsonParser::parse(input).unwrap(), frame);
+        assert_eq!(main_world(context, "root"), Some(17));
+        assert_eq!(main_world(context, "child"), None);
+        assert_eq!(main_world(&context.replace("true", "false"), "root"), None);
     }
 }

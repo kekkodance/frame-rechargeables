@@ -23,8 +23,8 @@ dist:
 dist/libframe_rechargeables.so: driver/frame_rechargeables.c driver/dlsym.map | dist
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-dist/frame-rechargeables-ui: ui/Cargo.toml ui/src/main.rs ui/inject.js | dist
-	cd ui && cargo build --release
+dist/frame-rechargeables-ui: ui/Cargo.toml ui/Cargo.lock ui/.cargo/config.toml ui/src/main.rs ui/inject.js | dist
+	cd ui && cargo build --locked --release
 	cp ui/target/release/frame-rechargeables-ui $@
 
 aarch64: aarch64-driver aarch64-ui
@@ -33,12 +33,12 @@ aarch64-driver: | dist
 	$(AARCH64_CC) $(AARCH64_CFLAGS) -o dist/libframe_rechargeables.so driver/frame_rechargeables.c $(LDFLAGS)
 
 aarch64-ui: | dist
-	cd ui && cargo build --release --target aarch64-unknown-linux-musl
+	cd ui && cargo build --locked --release --target aarch64-unknown-linux-musl
 	cp ui/target/aarch64-unknown-linux-musl/release/frame-rechargeables-ui dist/frame-rechargeables-ui
 
 aarch64-zig: | dist
 	zig cc -target aarch64-linux-gnu.2.17 $(COMMON_CFLAGS) -march=armv8.2-a -o dist/libframe_rechargeables.so driver/frame_rechargeables.c $(LDFLAGS)
-	cd ui && cargo build --release --target aarch64-unknown-linux-musl
+	cd ui && cargo build --locked --release --target aarch64-unknown-linux-musl
 	cp ui/target/aarch64-unknown-linux-musl/release/frame-rechargeables-ui dist/frame-rechargeables-ui
 
 test:
@@ -91,8 +91,8 @@ test:
 		$(CC) -O1 -Wall -Wextra -Werror -o "$$tmp_dir/vrserver" "$$tmp_dir/vrserver_strip.c" && \
 		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so" "$$tmp_dir/vrserver" empty && \
 		LD_PRELOAD="$$tmp_dir/libframe_rechargeables.so:$$tmp_dir/libbase.so" "$$tmp_dir/vrserver" keep
-	cd ui && cargo clippy --all-targets -- -D warnings
-	cd ui && cargo test
+	cd ui && cargo clippy --locked --all-targets -- -D warnings
+	cd ui && cargo test --locked
 
 clean:
 	rm -rf dist

@@ -12,6 +12,11 @@ static IVRPropertiesObj *g_driver_cached_props = NULL;
 static const char *g_mock_read_ctrl_type = NULL;
 static bool g_mock_read_fail_untouched = false;
 static bool g_mock_bump_chem_gen_on_write = false;
+static bool g_mock_reject_write = false;
+static bool g_mock_reject_identity = false;
+
+/* Valve's OpenVR ABI, independent of the driver's local declaration. */
+enum { OPENVR_CONTROLLER_TYPE = 7000 };
 
 static ETrackedPropertyError mock_ReadPropertyBatch(void *self, PropertyContainerHandle_t ulContainer,
                                                     PropertyRead_t *pBatch, uint32_t unCount) {
@@ -21,7 +26,7 @@ static ETrackedPropertyError mock_ReadPropertyBatch(void *self, PropertyContaine
         return 9;
     }
     for (uint32_t i = 0; i < unCount; i++) {
-        if (g_mock_read_ctrl_type && pBatch[i].prop == Prop_ControllerType_String && pBatch[i].pvBuffer) {
+        if (g_mock_read_ctrl_type && pBatch[i].prop == OPENVR_CONTROLLER_TYPE && pBatch[i].pvBuffer) {
             snprintf((char *)pBatch[i].pvBuffer, pBatch[i].unBufferSize, "%s", g_mock_read_ctrl_type);
             pBatch[i].eError = 0;
         } else {
@@ -34,10 +39,15 @@ static ETrackedPropertyError mock_ReadPropertyBatch(void *self, PropertyContaine
 static ETrackedPropertyError mock_WritePropertyBatch(void *self, PropertyContainerHandle_t ulContainer,
                                                      PropertyWrite_t *pBatch, uint32_t unCount) {
     (void)self;
+    if (g_mock_reject_write) return 9;
     g_mock_write_count++;
     g_mock_last_container = ulContainer;
     for (uint32_t i = 0; i < unCount; i++) {
         pBatch[i].eError = 0;
+        if (g_mock_reject_identity && pBatch[i].prop == OPENVR_CONTROLLER_TYPE) {
+            pBatch[i].eError = 9;
+            continue;
+        }
         if (pBatch[i].prop == Prop_DeviceBatteryPercentage_Float &&
             pBatch[i].unBufferSize == sizeof(float) &&
             pBatch[i].pvBuffer) {
@@ -225,7 +235,7 @@ static void test_openvr_lifecycle(void) {
     float raw_pct = 0.375f;
     PropertyWrite_t batch[2];
     memset(batch, 0, sizeof(batch));
-    batch[0].prop = Prop_ControllerType_String;
+    batch[0].prop = OPENVR_CONTROLLER_TYPE;
     batch[0].writeType = PropertyWrite_Set;
     batch[0].pvBuffer = (void *)ctrl_type;
     batch[0].unBufferSize = (uint32_t)sizeof(ctrl_type);
@@ -250,6 +260,25 @@ static void test_openvr_lifecycle(void) {
     /* Subsequent RunFrame with no chemistry change must not replay again */
     prov->vtable->RunFrame(prov);
     assert(g_mock_write_count == 2);
+
+    /* A rejected write leaves the last accepted sample available for replay. */
+    float rejected = 0.625f;
+    PropertyWrite_t rejected_batch = batch[1];
+    rejected_batch.pvBuffer = &rejected;
+    g_mock_reject_write = true;
+    assert(g_driver_cached_props->vtable->WritePropertyBatch(g_driver_cached_props, 101, &rejected_batch, 1) == 9);
+    g_mock_reject_write = false;
+    __atomic_store_n(&g_replay_needed, true, __ATOMIC_RELEASE);
+    prov->vtable->RunFrame(prov);
+    assert(fabsf(g_mock_last_written - 0.375f) < 1e-6f);
+
+    /* A successful erase must not be undone by the next chemistry toggle. */
+    PropertyWrite_t erase = { .prop = Prop_DeviceBatteryPercentage_Float, .writeType = 1 };
+    assert(g_driver_cached_props->vtable->WritePropertyBatch(g_driver_cached_props, 101, &erase, 1) == 0);
+    int writes_after_erase = g_mock_write_count;
+    __atomic_store_n(&g_replay_needed, true, __ATOMIC_RELEASE);
+    prov->vtable->RunFrame(prov);
+    assert(g_mock_write_count == writes_after_erase);
 
     /* Query unknown container via ReadPropertyBatch and verify heap batch path (unCount > 16) */
     g_chemistry = CHEM_NIMH;
@@ -280,6 +309,13 @@ static void test_openvr_lifecycle(void) {
     assert(fabsf(g_mock_last_written - 0.375f) < 1e-6f);
     g_mock_read_ctrl_type = NULL;
 
+    /* A rejected identity must not remap a non-Frame container's accepted sample. */
+    g_mock_reject_identity = true;
+    assert(g_driver_cached_props->vtable->WritePropertyBatch(g_driver_cached_props, 303, batch, 2) == 0);
+    assert(batch[0].eError == 9 && batch[1].eError == 0);
+    assert(fabsf(g_mock_last_written - 0.375f) < 1e-6f);
+    g_mock_reject_identity = false;
+
     /* Batch-level ReadPropertyBatch failure leaving entries untouched must yield DEV_UNKNOWN, not DEV_OTHER */
     g_mock_read_fail_untouched = true;
     assert(query_container_kind(&g_mock_props, 404) == DEV_UNKNOWN);
@@ -293,7 +329,7 @@ static void test_openvr_lifecycle(void) {
     float raw_reused = 0.375f;
     PropertyWrite_t reuse_batch[2];
     memset(reuse_batch, 0, sizeof(reuse_batch));
-    reuse_batch[0].prop = Prop_ControllerType_String;
+    reuse_batch[0].prop = OPENVR_CONTROLLER_TYPE;
     reuse_batch[0].writeType = PropertyWrite_Set;
     reuse_batch[0].pvBuffer = (void *)other_ctrl;
     reuse_batch[0].unBufferSize = (uint32_t)sizeof(other_ctrl);

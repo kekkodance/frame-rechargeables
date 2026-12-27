@@ -30,12 +30,12 @@
   };
 
   if (window.__frameRechargeablesInstalled) {
-    if (
-      window.__frameRechargeablesScriptId === SCRIPT_ID ||
-      typeof window.__frameRechargeablesDispose !== "function"
-    ) {
+    if (window.__frameRechargeablesScriptId === SCRIPT_ID) {
       window.__frameRechargeablesUpdateFromHost(INITIAL_CHEM);
-      return;
+      return "ready";
+    }
+    if (typeof window.__frameRechargeablesDispose !== "function") {
+      return "legacy";
     }
     try {
       window.__frameRechargeablesDispose();
@@ -66,6 +66,11 @@
   let installed = false;
   let perfObs = null;
   let activeUpdateNotifTag = null;
+  let renderedUpdateTag = null;
+  let availableUpdate = null;
+  let updateOfferToken = null;
+  let updateStatus = null;
+  const updateControlsListeners = new Set();
 
   const patchedJsxMods = new WeakSet();
   const patchedEntries = [];
@@ -105,6 +110,8 @@
     }
     disconnectPerfObserver();
     dropdownWaiters.clear();
+    updateControlsListeners.clear();
+    removeOurUpdateFromTray();
     for (let i = patchedEntries.length - 1; i >= 0; i--) {
       const entry = patchedEntries[i];
       try {
@@ -678,7 +685,7 @@
 
     if (!DropdownItem || !ReactMod) return null;
 
-    return ReactMod.createElement(DropdownItem, {
+    const chemistry = ReactMod.createElement(DropdownItem, {
       label: "Battery Chemistry",
       description: "Calibrate controller battery percentage for disposable alkaline or rechargeable Ni-MH AA cells.",
       layout: "inline",
@@ -688,6 +695,78 @@
       onChange: function (opt) {
         if (opt && (opt.data === "alkaline" || opt.data === "nimh")) {
           setChemistry(opt.data);
+        }
+      },
+    });
+    return ReactMod.createElement(
+      ReactMod.Fragment, null, chemistry, ReactMod.createElement(UpdateControls, { DropdownItem })
+    );
+  }
+
+  function refreshUpdateControls() {
+    for (const listener of updateControlsListeners) {
+      listener({ offer: availableUpdate, status: updateStatus });
+    }
+  }
+
+  function requestOfferedUpdate(info) {
+    if (!availableUpdate || availableUpdate.latestTag !== info.latestTag || !updateOfferToken ||
+        typeof window.__frameRechargeablesApplyUpdate !== "function") {
+      return false;
+    }
+    window.__frameRechargeablesApplyUpdate(info.latestTag + " " + updateOfferToken);
+    return true;
+  }
+
+  function UpdateControls({ DropdownItem }) {
+    const [model, setModel] = ReactMod.useState(() => ({ offer: availableUpdate, status: updateStatus }));
+    const [confirming, setConfirming] = ReactMod.useState(null);
+    const [localError, setLocalError] = ReactMod.useState("");
+    ReactMod.useEffect(function () {
+      updateControlsListeners.add(setModel);
+      setModel({ offer: availableUpdate, status: updateStatus });
+      return () => updateControlsListeners.delete(setModel);
+    }, []);
+
+    const { offer, status } = model;
+    const active = status && (status.phase === "updating" || status.phase === "installing");
+    const summary = localError || (status && (
+      status.phase === "complete" ? "Installed " + status.tag + "." :
+      status.phase === "error" ? status.message || "Update failed." :
+      status.phase === "installing" ? "Installing " + status.tag + "…" : "Verifying " + status.tag + "…"
+    ));
+    if (!offer || active) {
+      return summary ? ReactMod.createElement("div", { role: "status" }, summary) : null;
+    }
+
+    const reviewing = confirming === offer.latestTag;
+    const action = reviewing ? { data: "install", label: "Install and restart SteamVR" } :
+      { data: "review", label: "Review " + offer.latestTag };
+    const current = reviewing ? "Confirm update" : "Choose an action";
+    const options = [{ data: "idle", label: current }, action];
+    if (reviewing) options.push({ data: "cancel", label: "Cancel" });
+    return ReactMod.createElement(DropdownItem, {
+      label: "frame-rechargeables Update",
+      description: summary || (reviewing
+        ? "Install " + offer.latestTag + "? SteamVR will briefly restart."
+        : offer.latestTag + (offer.isPrerelease ? " (pre-release)" : "") + " is available."),
+      layout: "inline",
+      bottomSeparator: "standard",
+      rgOptions: options,
+      selectedOption: "idle",
+      onChange: function (option) {
+        setLocalError("");
+        if (option && option.data === "review") {
+          setConfirming(offer.latestTag);
+        } else if (option && option.data === "install") {
+          setConfirming(null);
+          try {
+            if (!requestOfferedUpdate(offer)) setLocalError("This update is no longer available.");
+          } catch (error) {
+            setLocalError(String(error));
+          }
+        } else {
+          setConfirming(null);
         }
       },
     });
@@ -921,7 +1000,8 @@
     const updatingRef = ReactMod.useRef(false);
 
     ReactMod.useEffect(function () {
-      const onStatus = function (status, msg) {
+      const onStatus = function (status, tag, msg) {
+        if (tag !== info.latestTag) return;
         if (status === "updating") {
           updatingRef.current = true;
           setPhase("updating");
@@ -929,12 +1009,10 @@
           updatingRef.current = true;
           setPhase("installing");
         } else if (status === "complete") {
-          if (msg === info.latestTag) {
-            updatingRef.current = false;
-            removeOurUpdateFromTray();
-            if (typeof closeModal === "function") {
-              closeModal();
-            }
+          updatingRef.current = false;
+          removeOurUpdateFromTray();
+          if (typeof closeModal === "function") {
+            closeModal();
           }
         } else if (status === "error") {
           updatingRef.current = false;
@@ -943,6 +1021,9 @@
         }
       };
       window.__frameRechargeablesUpdateStatusListeners.add(onStatus);
+      if (updateStatus && updateStatus.phase !== "error") {
+        onStatus(updateStatus.phase, updateStatus.tag, updateStatus.message);
+      }
       return function () {
         window.__frameRechargeablesUpdateStatusListeners.delete(onStatus);
       };
@@ -950,12 +1031,11 @@
 
     ReactMod.useEffect(function () {
       if (phase !== "updating" && phase !== "installing") return;
-      const timeoutMs = phase === "installing" ? 180000 : 150000;
       const timer = setTimeout(function () {
         updatingRef.current = false;
         setErrorMsg("Update timed out. Try again or run install.sh from Konsole.");
         setPhase("error");
-      }, timeoutMs);
+      }, 780000);
       return function () {
         clearTimeout(timer);
       };
@@ -1020,11 +1100,9 @@
         updatingRef.current = true;
         setPhase("updating");
         try {
-          if (typeof window.__frameRechargeablesApplyUpdate === "function") {
-            window.__frameRechargeablesApplyUpdate(info.latestTag);
-          } else {
+          if (!requestOfferedUpdate(info)) {
             updatingRef.current = false;
-            setErrorMsg("Updater host binding is not available.");
+            setErrorMsg("This update is no longer available. Open Battery Chemistry to check again.");
             setPhase("error");
           }
         } catch (err) {
@@ -1197,13 +1275,14 @@
         /* Popup toast (ShortTemplate): direct string title and body props */
         if (typeof p.title === "string" && typeof p.body === "string") {
           const toastIconClass = p.icon && p.icon.props && p.icon.props.className;
-          return ReactMod.cloneElement(origResult, {
+          const element = ReactMod.cloneElement(origResult, {
             logo: ReactMod.createElement(UpdateNotifLogo, { isToast: true }),
             icon: ReactMod.createElement(UpdateNotifTitleIcon, { className: toastIconClass }),
             title: custom.title,
             body: custom.shortBody,
             onActivate: onActivate,
           });
+          return ReactMod.createElement(RenderedUpdateNotification, { element, tag: custom.latestTag });
         }
         /* QAM Notifications tab (StandardTemplate): [Header, Body] children */
         if (Array.isArray(p.children) && p.children.length >= 2) {
@@ -1221,11 +1300,12 @@
               children: custom.body,
             });
           }
-          return ReactMod.cloneElement(origResult, {
+          const element = ReactMod.cloneElement(origResult, {
             logo: ReactMod.createElement(UpdateNotifLogo, { isToast: false }),
             onActivate: onActivate,
             children: nextChildren,
           });
+          return ReactMod.createElement(RenderedUpdateNotification, { element, tag: custom.latestTag });
         }
         console.warn(LOG, "Unexpected SystemUpdate notification element shape; hiding custom toast");
       } catch (err) {
@@ -1233,6 +1313,19 @@
       }
       return null;
     };
+  }
+
+  function RenderedUpdateNotification({ element, tag }) {
+    ReactMod.useEffect(function () {
+      if (disposed || renderedUpdateTag === tag) return;
+      try {
+        if (typeof window.__frameRechargeablesNotifDispatched === "function") {
+          window.__frameRechargeablesNotifDispatched(tag);
+          renderedUpdateTag = tag;
+        }
+      } catch (_) {}
+    }, [tag]);
+    return element;
   }
 
   function resolveSystemUpdateType(store) {
@@ -1271,11 +1364,6 @@
     }
 
     if (activeUpdateNotifTag === info.latestTag) {
-      try {
-        if (typeof window.__frameRechargeablesNotifDispatched === "function") {
-          window.__frameRechargeablesNotifDispatched(info.latestTag);
-        }
-      } catch (_) {}
       return;
     }
 
@@ -1313,19 +1401,25 @@
       };
       store.ProcessNotification(targetInfo, notif, 0);
       activeUpdateNotifTag = info.latestTag;
-      try {
-        if (typeof window.__frameRechargeablesNotifDispatched === "function") {
-          window.__frameRechargeablesNotifDispatched(info.latestTag);
-        }
-      } catch (_) {}
       console.log(LOG, "Dispatched native update notification for", info.latestTag);
     } catch (err) {
       console.error(LOG, "Failed to dispatch update notification:", err);
     }
   }
 
-  window.__frameRechargeablesNotifyUpdate = function (latestTag, currentVersion, isPrerelease) {
-    if (disposed || typeof latestTag !== "string" || !latestTag) return;
+  window.__frameRechargeablesNotifyUpdate = function (latestTag, currentVersion, isPrerelease, token, showToast) {
+    if (disposed) return;
+    if (typeof latestTag !== "string" || !latestTag) {
+      availableUpdate = null;
+      updateOfferToken = null;
+      if (notifRetryTimer !== null) {
+        clearTimeout(notifRetryTimer);
+        notifRetryTimer = null;
+      }
+      removeOurUpdateFromTray();
+      refreshUpdateControls();
+      return;
+    }
     const label = isPrerelease ? latestTag + " (pre-release)" : latestTag;
     const info = {
       latestTag: latestTag,
@@ -1335,21 +1429,24 @@
       shortBody: label + " is available",
       body: "Version " + label + " is available. Select to update.",
     };
-    dispatchUpdateNotification(info, 120);
+    availableUpdate = info;
+    updateOfferToken = token;
+    refreshUpdateControls();
+    if (showToast) dispatchUpdateNotification(info, 120);
   };
 
-  window.__frameRechargeablesOnUpdateStatus = function (status, message) {
-    if (status === "complete" && typeof message === "string" && message) {
-      removeOurUpdateFromTray(function (upd) {
-        return upd.latestTag === message || (upd.currentVersion && "v" + upd.currentVersion !== message);
-      });
-      if (activeUpdateNotifTag === message) {
+  window.__frameRechargeablesOnUpdateStatus = function (status, tag, message) {
+    updateStatus = status ? { phase: status, tag: tag, message: message } : null;
+    if (status === "complete") {
+      removeOurUpdateFromTray(function (upd) { return upd.latestTag === tag; });
+      if (activeUpdateNotifTag === tag) {
         activeUpdateNotifTag = null;
       }
     }
+    refreshUpdateControls();
     for (const fn of window.__frameRechargeablesUpdateStatusListeners) {
       try {
-        fn(status, message);
+        fn(status, tag, message);
       } catch (_) {}
     }
   };
@@ -1443,4 +1540,5 @@
       });
   }
   scheduleInstallAttempt();
+  return "ready";
 })();
