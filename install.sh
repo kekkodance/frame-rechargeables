@@ -699,6 +699,10 @@ fi
 atomic_install "$TMP_DIR/steamvr.conf" "$STEAMVR_DROPIN" 0644
 atomic_install "$TMP_DIR/ui.service" "$UI_SERVICE_FILE" 0644
 
+HAD_MIGRATION_PROMPTED=0
+if [ -f "$CONFIG_DIR/migration_prompted" ]; then
+    HAD_MIGRATION_PROMPTED=1
+fi
 systemctl_user daemon-reload
 UI_TOUCHED=1
 systemctl_user enable frame-rechargeables-ui.service
@@ -713,6 +717,9 @@ restart_steamvr() {
     trap '' HUP
     if ! systemctl_user restart steamvr.service || ! systemctl_user is-active --quiet steamvr.service; then
         die "SteamVR did not restart with the new installation."
+    fi
+    if [ "$HAD_MIGRATION_PROMPTED" = 0 ]; then
+        rm -f -- "$CONFIG_DIR/migration_prompted"
     fi
     trap 'exit 129' HUP
 }

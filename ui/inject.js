@@ -1376,7 +1376,6 @@
     const launchingRef = ReactMod.useRef(false);
 
     ReactMod.useEffect(function () {
-      markMigrationPrompted();
       if (modalToken) {
         window.__frameRechargeablesModalToken = modalToken;
       }
@@ -1433,8 +1432,12 @@
       ),
       strOKButtonText: "Open Installer",
       strCancelButtonText: "Later",
+      onCancel: function () {
+        markMigrationPrompted();
+      },
       onOK: function () {
         if (launchingRef.current) return;
+        markMigrationPrompted();
         launchingRef.current = true;
         setPhase("launching");
         launchCorniceMigration()
