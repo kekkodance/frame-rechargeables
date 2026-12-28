@@ -8,6 +8,8 @@ STEAMVR_DROPIN_DIR="${SYSTEMD_USER_DIR}/steamvr.service.d"
 STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/zz-frame-rechargeables.conf"
 LEGACY_STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
 UI_SERVICE="${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service"
+MIGRATE_HOME_LINK="${HOME}/upgrade-to-cornice.sh"
+MIGRATE_DESKTOP="${XDG_DATA_HOME:-${HOME}/.local/share}/applications/cornice-migrate.desktop"
 LOCK_PATH="${HOME}/.local/state/frame-rechargeables/operation.lock"
 UPDATER_UNIT=frame-rechargeables-updater.service
 
@@ -117,7 +119,7 @@ ESCAPED_INSTALL_DIR="$(printf '%s' "$INSTALL_DIR" | sed -e 's/[][\.^$*+?(){}|]/\
 pkill -u "$(id -u)" -f "^${ESCAPED_INSTALL_DIR}/frame-rechargeables-ui([[:space:]]|\$)" 2>/dev/null || true
 
 log "Removing systemd units and drop-ins..."
-rm -f "$UI_SERVICE" "${SYSTEMD_USER_DIR}/graphical-session.target.wants/frame-rechargeables-ui.service" "$STEAMVR_DROPIN" "$LEGACY_STEAMVR_DROPIN"
+rm -f "$UI_SERVICE" "${SYSTEMD_USER_DIR}/graphical-session.target.wants/frame-rechargeables-ui.service" "$STEAMVR_DROPIN" "$LEGACY_STEAMVR_DROPIN" "$MIGRATE_DESKTOP" "$MIGRATE_HOME_LINK"
 rmdir "$STEAMVR_DROPIN_DIR" 2>/dev/null || true
 
 log "Removing binaries, cached files, and config..."

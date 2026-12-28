@@ -21,6 +21,10 @@ STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/zz-frame-rechargeables.conf"
 LEGACY_STEAMVR_DROPIN="${STEAMVR_DROPIN_DIR}/frame-rechargeables.conf"
 UI_SERVICE_FILE="${SYSTEMD_USER_DIR}/frame-rechargeables-ui.service"
 UI_WANTS="${SYSTEMD_USER_DIR}/graphical-session.target.wants/frame-rechargeables-ui.service"
+MIGRATE_SCRIPT="${INSTALL_DIR}/migrate-to-cornice.sh"
+MIGRATE_HOME_LINK="${HOME}/upgrade-to-cornice.sh"
+DESKTOP_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/applications"
+MIGRATE_DESKTOP="${DESKTOP_DIR}/cornice-migrate.desktop"
 
 # ANSI colors (disabled if NO_COLOR is set or stdout is not a terminal)
 if [ -z "${NO_COLOR:-}" ] && [ -t 1 ]; then
@@ -178,6 +182,9 @@ managed_files() {
     "$1" "$LEGACY_STEAMVR_DROPIN" old-dropin
     "$1" "$UI_SERVICE_FILE" ui-unit
     "$1" "$UI_WANTS" ui-wants
+    "$1" "$MIGRATE_SCRIPT" migrate-script
+    "$1" "$MIGRATE_HOME_LINK" migrate-home-link
+    "$1" "$MIGRATE_DESKTOP" migrate-desktop
 }
 
 backup_file() {
@@ -254,6 +261,19 @@ download_file() {
         die "Neither curl nor wget was found."
     fi
 }
+
+# Interactive `curl ... | sh` installs from old links go straight to Cornice with Rechargeables enabled.
+if [ "${FRAME_RECHARGEABLES_BRIDGE_ONLY:-0}" != "1" ] &&
+   [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" != "1" ] &&
+   [ -z "$SCRIPT_DIR" ] && [ -z "$EXPLICIT_VERSION" ] &&
+   [ "$REPO" = "$DEFAULT_REPO" ] && ( : </dev/tty ) 2>/dev/null; then
+    CORNICE_REPO_TARGET="${CORNICE_REPO:-kekkodance/cornice}"
+    log "frame-rechargeables is now part of Cornice. Installing Cornice with Rechargeables enabled..."
+    download_file "https://raw.githubusercontent.com/${CORNICE_REPO_TARGET}/main/install.sh" "$TMP_DIR/cornice-install.sh"
+    exec 9>&-
+    sh "$TMP_DIR/cornice-install.sh" --enable rechargeables </dev/tty
+    exit 0
+fi
 
 resolve_latest_version() {
     latest_url="https://github.com/${REPO}/releases/latest"
@@ -510,7 +530,7 @@ read_service_preload() {
 
 log "Installing frame-rechargeables into ${INSTALL_DIR} (no rootfs changes required)"
 check_legacy_updaters
-mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$SYSTEMD_USER_DIR" "$STEAMVR_DROPIN_DIR" "$TMP_DIR/previous"
+mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$SYSTEMD_USER_DIR" "$STEAMVR_DROPIN_DIR" "$DESKTOP_DIR" "$TMP_DIR/previous"
 ui_state="$(systemctl_user show -p ActiveState --value frame-rechargeables-ui.service)" ||
     die "Cannot query the UI service."
 vr_state="$(systemctl_user show -p ActiveState --value steamvr.service)" ||
@@ -563,6 +583,13 @@ cat > "$TMP_DIR/steamvr.conf" <<EOF
 Environment="LD_PRELOAD=${ESCAPED_LD_PRELOAD}"
 EOF
 
+SKIP_BRIDGE_VR_RESTART=0
+if [ -f "$TMP_DIR/previous/driver" ] && [ -f "$TMP_DIR/previous/dropin" ] &&
+   [ ! -e "$TMP_DIR/previous/old-dropin" ] &&
+   cmp -s "$TMP_DIR/previous/dropin" "$TMP_DIR/steamvr.conf"; then
+    SKIP_BRIDGE_VR_RESTART=1
+fi
+
 ESCAPED_EXEC_BIN="$(printf '%s' "${INSTALL_DIR}/frame-rechargeables-ui" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' -e 's/\$/\$\$/g')"
 cat > "$TMP_DIR/ui.service" <<EOF
 [Unit]
@@ -581,9 +608,79 @@ RestartSec=3
 WantedBy=graphical-session.target
 EOF
 
+cat > "$TMP_DIR/migrate-to-cornice.sh" <<'EOF'
+#!/bin/sh
+set -u
+
+CORNICE_REPO="${CORNICE_REPO:-kekkodance/cornice}"
+CORNICE_INSTALL_URL="https://raw.githubusercontent.com/${CORNICE_REPO}/main/install.sh"
+
+printf '\n'
+printf '==========================================\n'
+printf '  Switching frame-rechargeables to Cornice\n'
+printf '==========================================\n\n'
+printf 'Your battery chemistry setting will be kept.\n'
+printf 'If asked for a password, type it with the on-screen keyboard and press Enter.\n'
+printf '(Characters stay hidden while you type.)\n\n'
+
+TMP_SCRIPT="$(mktemp)"
+cleanup() {
+    rm -f -- "$TMP_SCRIPT" || true
+}
+trap cleanup EXIT
+
+download_installer() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 "$1" -o "$2"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --https-only --timeout=15 --tries=2 -O "$2" "$1"
+    else
+        return 1
+    fi
+}
+
+if ! download_installer "$CORNICE_INSTALL_URL" "$TMP_SCRIPT"; then
+    printf '\nCould not download the Cornice installer.\n'
+    printf 'Check your Wi-Fi connection and try again.\n\n'
+    printf 'Press Enter to close... '
+    read -r _ </dev/tty 2>/dev/null || sleep 10
+    exit 1
+fi
+
+if sh "$TMP_SCRIPT" --enable rechargeables </dev/tty; then
+    printf '\nDone! Rechargeables is now managed in Settings -> Cornice.\n'
+    printf 'Closing in a few seconds...\n'
+    sleep 4
+    exit 0
+else
+    rc=$?
+    printf '\nCornice setup did not finish (exit code %s).\n' "$rc"
+    printf 'You can retry anytime from Settings -> Controller -> Steam Frame Controllers.\n\n'
+    printf 'Press Enter to close... '
+    read -r _ </dev/tty 2>/dev/null || sleep 15
+    exit "$rc"
+fi
+EOF
+
+cat > "$TMP_DIR/cornice-migrate.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Install Cornice
+Comment=Switch frame-rechargeables to Cornice
+Exec=/usr/bin/konsole --separate -e /bin/sh ${MIGRATE_SCRIPT}
+Icon=utilities-terminal
+Terminal=false
+Categories=System;Utility;
+EOF
+
 atomic_install "$TMP_DIR/libframe_rechargeables.so" "$INSTALL_DIR/libframe_rechargeables.so" 0755
 atomic_install "$TMP_DIR/frame-rechargeables-ui" "$INSTALL_DIR/frame-rechargeables-ui" 0755
 atomic_install "$TMP_DIR/uninstall.sh" "$INSTALL_DIR/uninstall.sh" 0755
+atomic_install "$TMP_DIR/migrate-to-cornice.sh" "$MIGRATE_SCRIPT" 0755
+atomic_install "$TMP_DIR/cornice-migrate.desktop" "$MIGRATE_DESKTOP" 0644
+if [ ! -d "$MIGRATE_HOME_LINK" ] || [ -L "$MIGRATE_HOME_LINK" ]; then
+    ln -sfT "$MIGRATE_SCRIPT" "$MIGRATE_HOME_LINK"
+fi
 printf '%s\n' "$REPO" > "$TMP_DIR/release-repo"
 atomic_install "$TMP_DIR/release-repo" "$RELEASE_REPO_FILE" 0600
 if [ -s "$TMP_DIR/release-signing.pub" ]; then
@@ -624,6 +721,8 @@ case "$vr_state" in
     active|activating|reloading)
         if [ "${FRAME_RECHARGEABLES_NO_RESTART:-0}" = 1 ]; then
             log "SteamVR restart deferred. The new driver will load at its next start."
+        elif [ "$SKIP_BRIDGE_VR_RESTART" = 1 ]; then
+            log "Existing driver already active; skipping SteamVR restart for Cornice switch."
         elif [ "${FRAME_RECHARGEABLES_AUTO_RESTART:-0}" = 1 ] || ! ( : </dev/tty ) 2>/dev/null; then
             restart_steamvr
         else

@@ -23,6 +23,8 @@ const INJECT_JS_TEMPLATE: &str = include_str!("../inject.js");
 const BINDING_NAME: &str = "__frameRechargeablesSetChemistry";
 const BINDING_APPLY_UPDATE: &str = "__frameRechargeablesApplyUpdate";
 const BINDING_NOTIF_DISPATCHED: &str = "__frameRechargeablesNotifDispatched";
+const BINDING_MIGRATION_PROMPTED: &str = "__frameRechargeablesMigrationPrompted";
+const BINDING_LAUNCH_MIGRATION: &str = "__frameRechargeablesLaunchMigration";
 const DEFAULT_REPO: &str = "kekkodance/frame-rechargeables";
 const UPDATER_UNIT: &str = "frame-rechargeables-updater.service";
 const CDP_HOST: &str = "127.0.0.1";
@@ -66,6 +68,55 @@ fn config_file() -> PathBuf {
 
 fn notified_version_file() -> PathBuf {
     config_dir().join("notified_version")
+}
+
+fn migration_prompted_file() -> PathBuf {
+    config_dir().join("migration_prompted")
+}
+
+fn is_migration_prompted() -> bool {
+    migration_prompted_file().exists()
+}
+
+fn write_migration_prompted() -> io::Result<()> {
+    write_atomic_file(&migration_prompted_file(), ".migration_prompted.tmp", "1\n")
+}
+
+fn migrate_script_path() -> PathBuf {
+    if let Ok(home) = env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home)
+                .join(".local/share/frame-rechargeables/migrate-to-cornice.sh");
+        }
+    }
+    PathBuf::from("/tmp/migrate-to-cornice.sh")
+}
+
+fn launch_migration_konsole() -> Result<(), String> {
+    let script = migrate_script_path();
+    if !script.is_file() {
+        return Err("Migration script is missing.".into());
+    }
+    let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+    let status = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--collect",
+            "--no-block",
+            "--unit=frame-rechargeables-migrate.service",
+            &format!("--setenv=DISPLAY={display}"),
+            "/usr/bin/konsole",
+            "--separate",
+            "-e",
+            "/bin/sh",
+        ])
+        .arg(&script)
+        .status()
+        .map_err(|e| format!("Could not launch Konsole: {e}"))?;
+    if !status.success() {
+        return Err(format!("Konsole launch exited with {status}"));
+    }
+    Ok(())
 }
 
 fn is_valid_repo(s: &str) -> bool {
@@ -1840,6 +1891,20 @@ fn push_update_status(
     evaluate(ws, next_id, context, &expr).map(|_| ())
 }
 
+fn push_migration_state(
+    ws: &mut WebSocket,
+    next_id: &mut u64,
+    context: u64,
+    available: bool,
+    prompted: bool,
+) -> io::Result<()> {
+    let expr = format!(
+        "window.__frameRechargeablesSetMigration?.({}, {});",
+        available, prompted
+    );
+    evaluate(ws, next_id, context, &expr).map(|_| ())
+}
+
 struct SteamContext {
     id: u64,
     first_binding_request: u64,
@@ -1849,12 +1914,20 @@ struct SteamContext {
     chemistry: &'static str,
     offer: Option<UpdateOffer>,
     status: Option<UpdateStatus>,
+    migration_available: bool,
+    migration_prompted: bool,
 }
 
 impl SteamContext {
     fn inject(ws: &mut WebSocket, next_id: &mut u64, id: u64) -> io::Result<Self> {
         let first_binding_request = *next_id;
-        for binding in [BINDING_NAME, BINDING_APPLY_UPDATE, BINDING_NOTIF_DISPATCHED] {
+        for binding in [
+            BINDING_NAME,
+            BINDING_APPLY_UPDATE,
+            BINDING_NOTIF_DISPATCHED,
+            BINDING_MIGRATION_PROMPTED,
+            BINDING_LAUNCH_MIGRATION,
+        ] {
             let params = format!("{{\"name\":{},\"executionContextId\":{id}}}", json_escape_str(binding));
             cdp_send(ws, next_id, "Runtime.addBinding", Some(&params))?;
         }
@@ -1862,6 +1935,7 @@ impl SteamContext {
         Ok(Self {
             id, first_binding_request, injection_request, ready: false, refresh: true,
             chemistry: read_chemistry(), offer: None, status: None,
+            migration_available: false, migration_prompted: true,
         })
     }
 
@@ -1893,6 +1967,16 @@ impl SteamContext {
         if self.refresh || status != self.status {
             push_update_status(ws, next_id, self.id, status.as_ref())?;
             self.status = status;
+        }
+        let migration_available = migrate_script_path().is_file();
+        let migration_prompted = is_migration_prompted();
+        if self.refresh
+            || migration_available != self.migration_available
+            || migration_prompted != self.migration_prompted
+        {
+            push_migration_state(ws, next_id, self.id, migration_available, migration_prompted)?;
+            self.migration_available = migration_available;
+            self.migration_prompted = migration_prompted;
         }
         self.refresh = false;
         Ok(())
@@ -1933,6 +2017,18 @@ impl SteamContext {
                     log(&e);
                 }
                 self.refresh = true;
+            }
+            Some(BINDING_MIGRATION_PROMPTED) => {
+                if let Err(e) = write_migration_prompted() {
+                    log(&format!("Could not save migration prompt state: {e}"));
+                } else {
+                    self.migration_prompted = true;
+                }
+            }
+            Some(BINDING_LAUNCH_MIGRATION) => {
+                if let Err(e) = launch_migration_konsole() {
+                    log(&format!("Fallback Konsole launch failed: {e}"));
+                }
             }
             _ => {}
         }
@@ -2137,6 +2233,10 @@ mod tests {
         assert!(script.contains("__frameRechargeablesNotifyUpdate"));
         assert!(script.contains("__frameRechargeablesApplyUpdate"));
         assert!(script.contains("__frameRechargeablesNotifDispatched"));
+        assert!(script.contains("__frameRechargeablesMigrationPrompted"));
+        assert!(script.contains("__frameRechargeablesLaunchMigration"));
+        assert!(script.contains("__frameRechargeablesSetMigration"));
+        assert!(script.contains("Switch to Cornice"));
         assert!(script.contains("__frameRechargeablesDispose"));
         assert!(script.contains("bEnableInReducedUI"));
     }
