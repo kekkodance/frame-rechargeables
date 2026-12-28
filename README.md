@@ -16,15 +16,15 @@ Fixes Steam Frame's controller battery percentage reporting for rechargeable Ni-
 > [!WARNING]  
 > This tool is ***not*** going to fix reporting for **Li-Ion 1.5V** rechargeable batteries, as they vary too much from brand to brand and are unpredictable.
 
-## Install
+## Install with Cornice
 
-Open **Konsole** on your Steam Frame, and type in:
+`frame-rechargeables` is installed and updated through [Cornice](https://github.com/kekkodance/cornice). Open **Konsole** on your Steam Frame and run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kekkodance/frame-rechargeables/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/kekkodance/cornice/main/install.sh | sh -s -- --enable rechargeables
 ```
 
-Then in the headset, open **Settings → Controller → Steam Frame Controllers (Details)** to switch **Battery Chemistry** between **Alkaline (1.5V)** and **Ni-MH (1.2V Rechargeable)**.
+This installs Cornice with **Rechargeables** already enabled and keeps your existing chemistry setting if you are upgrading from an older standalone install. Switch **Battery Chemistry** between **Alkaline (1.5V)** and **Ni-MH (1.2V Rechargeable)** anytime in **Settings -> Cornice** or **Settings -> Controller -> Steam Frame Controllers (Details)**.
 
 ## How does it work?
 
@@ -42,19 +42,15 @@ Then in the headset, open **Settings → Controller → Steam Frame Controllers 
 <img width="600" height="auto" alt="Update dialog" src="https://github.com/user-attachments/assets/b52ebbe0-038f-425e-b4fe-491be9462fa9" />
 
 
-## Uninstall (removes all traces)
+## Uninstall
 
-Open **Konsole** on your Steam Frame, and type in:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/kekkodance/frame-rechargeables/main/uninstall.sh | sh
-```
-
-Or offline from the headset:
+Toggle **Rechargeables** off in **Settings -> Cornice**, or remove Cornice completely from **Konsole**:
 
 ```sh
-~/.local/share/frame-rechargeables/uninstall.sh
+curl -fsSL https://raw.githubusercontent.com/kekkodance/cornice/main/uninstall.sh | sh
 ```
+
+If you are still on an older standalone install, run `~/.local/share/frame-rechargeables/uninstall.sh`.
 
 ## Development
 
